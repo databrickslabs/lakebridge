@@ -12,9 +12,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-import requests
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service.geniemigrate import DestinationKind
 from databricks.sdk.service.workspace import ExportFormat
 
@@ -28,7 +26,8 @@ MAX_EXPORT_BYTES = 200 * 1024 * 1024
 """How much content one streamed folder download takes (measured). Not checked up front: a larger folder fails to
 download, and its files are then exported one by one."""
 
-_DOWNLOAD_ERRORS = (DatabricksError, requests.exceptions.RequestException, TimeoutError, zipfile.BadZipFile)
+_DOWNLOAD_ERRORS = (OSError, zipfile.BadZipFile)
+"""What a folder download can raise: the SDK, network, timeout and token-refresh errors are all `OSError`s."""
 
 
 @dataclass(frozen=True)

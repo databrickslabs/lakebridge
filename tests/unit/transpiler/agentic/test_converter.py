@@ -833,3 +833,18 @@ def test_the_results_file_says_when_the_conversion_didnt_complete(ws, upload_ws,
     assert document["completed"] is False
     assert document["error"] == result.error == f"Conversion run 1 failed. The project: {URL}"
     assert [file["status"] for file in document["files"]] == ["MISSING", "MISSING"]
+
+
+def test_treats_a_failed_token_refresh_like_any_failed_check(ws, upload_ws, sources, tmp_path: Path) -> None:
+    class TokenFails(FakeOperation):
+        def done(self) -> bool:
+            raise OSError("cannot get access token")
+
+    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, TokenFails(_run(ACTIVE))]
+    ws.genie_migrate.list_files.return_value = []
+
+    result = _convert(_converter(ws, upload_ws), sources, tmp_path)
+
+    assert result.error == f"Could not check on the conversion (cannot get access token). The project: {URL}"
+    assert result.results_file is not None
+    assert json.loads(result.results_file.read_text())["completed"] is False
