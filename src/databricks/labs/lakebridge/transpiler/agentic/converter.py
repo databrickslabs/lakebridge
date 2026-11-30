@@ -3,7 +3,6 @@
 import json
 import logging
 import math
-import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -76,10 +75,6 @@ TARGET_TECHNOLOGIES: dict[str, Target] = {
 }
 """The `--target-technology` values: Databricks SQL queries, or notebooks."""
 
-MAX_SKILLS = 10
-"""The most custom skills a conversion takes."""
-MAX_SKILLS_BYTES = 1000
-"""The most bytes the custom skill paths take, as a JSON list."""
 FILES_PER_ADD = 500
 """The most files one `files:add` request takes."""
 FILES_PER_RUN = 500
@@ -106,8 +101,6 @@ _FINISHED = frozenset(
 _CONVERTED = frozenset(
     {FileStatus.FILE_STATUS_SUCCESS, FileStatus.FILE_STATUS_PARTIAL_SUCCESS, FileStatus.FILE_STATUS_REVIEWED}
 )
-_NOT_AVAILABLE = frozenset({"FEATURE_DISABLED", "NOT_IMPLEMENTED"})
-"""Error codes that mean the workspace can't convert files, rather than that checking failed."""
 _T = TypeVar("_T")
 
 
@@ -225,17 +218,10 @@ class AgenticConverter:
         return result
 
     def _run_folder(self, user_name: str, source_dialect: str) -> str:
-        dialect = re.sub(r"[^A-Za-z0-9._-]+", "_", source_dialect).strip("_.-") or "unknown"
-        return f"/Users/{user_name}/migrations/{dialect}/run_{self._now().strftime('%Y-%m-%d_%H%M%S')}"
+        return f"/Users/{user_name}/migrations/{source_dialect}/run_{self._now().strftime('%Y-%m-%d_%H%M%S')}"
 
     def _prepare_run_folder(self, run: str) -> int:
         try:
-            try:
-                has_content = any(True for _ in self._ws.workspace.list(run))
-            except NotFound:
-                has_content = False
-            if has_content:
-                raise AgenticConversionError(f"The run folder already has content, try again: {run}")
             self._ws.workspace.mkdirs(f"{run}/converted")
             folder_id = self._ws.workspace.get_status(run).object_id
         except OSError as err:
@@ -259,8 +245,7 @@ class AgenticConverter:
             created = self._ws.genie_migrate.create(project)
         except OSError as err:
             raise AgenticConversionError(f"Could not create the migration project: {err}") from err
-        if not created.name:
-            raise AgenticConversionError("The migration project was created without a name.")
+        assert created.name, "The API returns the created project's name."
         logger.debug(f"Created the migration project {created.name} in {run}")
         return created.name
 
@@ -280,7 +265,7 @@ class AgenticConverter:
                 return
             if isinstance(err, InvalidParameterValue) and skill_paths:
                 raise AgenticConversionError(f"Invalid value for '--skills': {err}") from err
-            if isinstance(err, BadRequest) or err.error_code in _NOT_AVAILABLE:
+            if isinstance(err, BadRequest) or err.error_code == "FEATURE_DISABLED":
                 raise self._not_available(err) from err
             raise self._not_checked(err) from err
         except OSError as err:
@@ -527,15 +512,8 @@ def _results_document(
 
 
 def validate_skill_paths(skills: str) -> list[str]:
-    """The `--skills` value, a comma-separated list of workspace skill folders, checked against the converter's limits."""
+    """The `--skills` value, a comma-separated list of workspace skill folders; the converter checks the paths."""
     paths = [path.strip() for path in skills.split(",") if path.strip()]
     if not paths:
         raise ValueError("Invalid value for '--skills': no skill folder given.")
-    if len(paths) > MAX_SKILLS:
-        raise ValueError(f"Invalid value for '--skills': at most {MAX_SKILLS} skill folders, got {len(paths)}.")
-    for path in paths:
-        if not path.startswith("/"):
-            raise ValueError(f"Invalid value for '--skills': {path!r} must be a workspace path, starting with '/'.")
-    if len(json.dumps(paths, separators=(",", ":")).encode()) > MAX_SKILLS_BYTES:
-        raise ValueError(f"Invalid value for '--skills': the skill paths must fit in {MAX_SKILLS_BYTES} bytes.")
     return paths

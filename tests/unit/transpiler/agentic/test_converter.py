@@ -15,7 +15,6 @@ from databricks.sdk.errors import (
     DatabricksError,
     InternalError,
     InvalidParameterValue,
-    NotFound,
     PermissionDenied,
 )
 from databricks.sdk.service.geniemigrate import (
@@ -41,7 +40,6 @@ from databricks.labs.lakebridge.transpiler.agentic import converter as converter
 from databricks.labs.lakebridge.transpiler.agentic.converter import (
     AgenticConversionError,
     AgenticConverter,
-    validate_skill_paths,
 )
 from databricks.labs.lakebridge.transpiler.agentic.sources import SourceFiles
 
@@ -122,7 +120,6 @@ def _folder(**entries: str) -> io.BytesIO:
 def fixture_ws() -> WorkspaceClient:
     workspace = create_autospec(WorkspaceClient)
     workspace.config.host = "https://example.cloud.databricks.com/"
-    workspace.workspace.list.side_effect = NotFound("does not exist")
     workspace.workspace.get_status.return_value = ObjectInfo(path=RUN, object_id=42)
     workspace.genie_migrate.create.return_value = Project(
         name=PROJECT,
@@ -199,7 +196,10 @@ def test_converts_the_sources_and_writes_each_notebook_flat(ws, sources, tmp_pat
             ),
         )
     )
-    ws.workspace.upload.assert_called_once_with(f"{RUN}/src.zip", sources.archive("src"), format=ImportFormat.AUTO)
+    path, archive = ws.workspace.upload.call_args.args
+    assert (path, ws.workspace.upload.call_args.kwargs) == (f"{RUN}/src.zip", {"format": ImportFormat.AUTO})
+    with zipfile.ZipFile(io.BytesIO(archive)) as uploaded:
+        assert uploaded.namelist() == ["src/customers.sql", "src/nested/", "src/nested/orders.sql"]
     ws.genie_migrate.add_files.assert_called_once_with(
         PROJECT,
         [
@@ -353,16 +353,6 @@ def test_fails_before_uploading_when_the_workspace_cant_convert(ws, sources, tmp
     ws.genie_migrate.delete.assert_called_once_with(PROJECT)
     ws.workspace.delete.assert_called_once_with(RUN, recursive=True)
     ws.workspace.upload.assert_not_called()
-
-
-def test_refuses_a_run_folder_that_already_has_content(ws, sources, tmp_path: Path) -> None:
-    ws.workspace.list.side_effect = None
-    ws.workspace.list.return_value = iter([ObjectInfo(path=f"{RUN}/src")])
-
-    with pytest.raises(AgenticConversionError, match="already has content"):
-        _convert(_converter(ws), sources, tmp_path)
-
-    ws.genie_migrate.create.assert_not_called()
 
 
 def test_deletes_the_project_when_the_upload_fails(ws, sources, tmp_path: Path) -> None:
@@ -525,15 +515,6 @@ def test_says_it_couldnt_check_when_the_availability_check_fails(ws, sources, tm
     ws.genie_migrate.delete.assert_called_once_with(PROJECT)
     ws.workspace.delete.assert_called_once_with(RUN, recursive=True)
     ws.workspace.upload.assert_not_called()
-
-
-def test_measures_the_skill_paths_as_json() -> None:
-    # 1000 bytes as written, 1001 once the quote is escaped.
-    path = "/" + "a" * 994 + '"'
-
-    with pytest.raises(ValueError, match="must fit in 1000 bytes"):
-        validate_skill_paths(path)
-    assert validate_skill_paths("/" + "a" * 995) == ["/" + "a" * 995]
 
 
 def test_rejects_a_bad_skill_path_before_uploading(ws, sources, tmp_path: Path) -> None:

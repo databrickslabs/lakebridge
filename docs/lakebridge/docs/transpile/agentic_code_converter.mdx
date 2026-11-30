@@ -76,8 +76,7 @@ Each conversion gets its own folder in your workspace home folder, holding the m
 └── converted/                                       the converted files
 ```
 
-- The upload leaves out dot folders and dotfiles (`.git`, `.venv`, `.DS_Store`, …), `node_modules`, `__pycache__`,
-  `Thumbs.db` and Lakebridge Analyzer output files.
+- The upload leaves out dot folders and dotfiles, `node_modules`, `__pycache__` and Lakebridge Analyzer outputs.
 - One conversion takes up to 2000 files, converted in runs of up to 500, one after another.
 - Every conversion creates a new run folder and migration project; earlier ones aren't touched.
 
@@ -119,10 +118,8 @@ It also writes `lakebridge-agentic-results.json` into `--output-folder`:
 | `files[].workspace_path` | The converted file in the workspace. |
 | `files[].error` | The converter's error for the file, if any. |
 
-The command exits with a non-zero code when the conversion didn't run to the end: the converter isn't available in
-the workspace, the upload failed, another conversion run was already active in the project, a conversion run failed or
-was cancelled, or the converted files couldn't be written locally. Files that failed to convert don't change the exit
-code.
+The command exits with a non-zero code when the conversion didn't run to the end; files that failed to convert don't
+change the exit code.
 
 Pressing Ctrl+C stops Lakebridge from waiting; the conversion keeps running in the migration project.
 
