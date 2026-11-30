@@ -59,13 +59,6 @@ def test_rejects_more_files_than_one_conversion_takes(tmp_path: Path, monkeypatc
         SourceFiles.collect(tmp_path)
 
 
-def test_rejects_files_whose_outputs_would_overwrite_each_other(tmp_path: Path) -> None:
-    _write(tmp_path, "a/x.sql", "b/x.ddl", "c/y.sql")
-
-    with pytest.raises(SourceFilesError, match=r"same name without their extension.*a/x\.sql, b/x\.ddl"):
-        SourceFiles.collect(tmp_path)
-
-
 def test_archive_has_every_folder_before_its_files_under_one_root(tmp_path: Path) -> None:
     _write(tmp_path, "a.sql", "nested/deeper/b.sql")
 

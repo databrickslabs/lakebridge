@@ -15,9 +15,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize(("target", "extension"), [("SPARKSQL", ".sql"), ("PYSPARK", ".py")])
-def test_converts_and_writes_each_result_into_its_source_folder(
-    ws: WorkspaceClient, tmp_path: Path, target: str, extension: str
-) -> None:
+def test_converts_and_writes_each_result_flat(ws: WorkspaceClient, tmp_path: Path, target: str, extension: str) -> None:
     input_source = tmp_path / "input"
     (input_source / "nested").mkdir(parents=True)
     (input_source / "orders.sql").write_text("SELECT IFF(amount > 100, 'big', 'small') AS size FROM orders;\n")
@@ -37,7 +35,6 @@ def test_converts_and_writes_each_result_into_its_source_folder(
     try:
         assert result.error is None
         assert result.summary["total_files_processed"] == 2
-        # The converter writes its outputs flat, and so does the local output.
         assert set(result.written.values()) == {
             output_folder / f"orders{extension}",
             output_folder / f"customers{extension}",

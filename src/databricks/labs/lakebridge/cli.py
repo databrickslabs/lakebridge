@@ -42,6 +42,7 @@ from databricks.labs.lakebridge.reconcile.recon_config import (
 from databricks.labs.lakebridge.reconcile.runner import ReconcileRunner
 from databricks.labs.lakebridge.transpiler.agentic.converter import (
     AGENTIC_TRANSPILER,
+    HTTP_TIMEOUT_SECONDS,
     SOURCE_DIALECTS,
     TARGET_TECHNOLOGIES,
     AgenticConversionError,
@@ -210,8 +211,6 @@ def _transpile_agentic(
 ) -> None:
     skill_paths = validate_skill_paths(skills) if skills is not None else []
     config, target_technology = checker.check_agentic()
-    if converter is None:
-        converter = AgenticConverter(ctx.workspace_client)
     assert config.input_source is not None and config.output_folder is not None and config.source_dialect is not None
     try:
         sources = SourceFiles.collect(Path(config.input_source))
@@ -221,6 +220,11 @@ def _transpile_agentic(
     ctx.add_user_agent_extra("transpiler_plugin_name", AGENTIC_TRANSPILER)
     ctx.add_user_agent_extra("transpiler_target_tech", make_alphanum_or_semver(target_technology))
     ctx.add_user_agent_extra("transpiler_file_count", str(len(sources.relative_paths)))
+    if converter is None:
+        # Created after the User-Agent extras, which replace the context's client.
+        client_config = ctx.workspace_client.config.copy()
+        client_config.http_timeout_seconds = HTTP_TIMEOUT_SECONDS
+        converter = AgenticConverter(WorkspaceClient(config=client_config))
     user_name = ctx.current_user.user_name
     if not user_name:
         raise_validation_exception("Could not resolve the current workspace user.")

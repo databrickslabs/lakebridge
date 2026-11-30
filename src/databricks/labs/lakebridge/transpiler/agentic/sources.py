@@ -4,7 +4,6 @@ import io
 import logging
 import os
 import zipfile
-from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -35,7 +34,7 @@ _FOLDER_TIME = (1980, 1, 1, 0, 0, 0)
 
 
 class SourceFilesError(ValueError):
-    """The input can't be converted as it is: too many files, or files whose outputs would collide."""
+    """The input can't be converted as it is: no files, or too many."""
 
 
 @dataclass(frozen=True)
@@ -66,18 +65,6 @@ class SourceFiles:
             raise SourceFilesError(f"No files to convert in: {self.root}")
         if len(self.relative_paths) > MAX_UPLOAD_FILES:
             msg = f"The input has {len(self.relative_paths)} files, above the {MAX_UPLOAD_FILES}-file limit for one conversion."
-            raise SourceFilesError(msg)
-        # The converter writes every output into one folder, named after its source without the extension.
-        by_stem: dict[str, list[PurePosixPath]] = defaultdict(list)
-        for path in self.relative_paths:
-            by_stem[path.stem].append(path)
-        clashes = [paths for paths in by_stem.values() if len(paths) > 1]
-        if clashes:
-            described = "; ".join(", ".join(str(path) for path in paths) for paths in clashes)
-            msg = (
-                "These files have the same name without their extension, so their converted outputs would overwrite "
-                f"each other: {described}. Rename or move them, then try again."
-            )
             raise SourceFilesError(msg)
 
     def archive(self, root_name: str) -> bytes:
