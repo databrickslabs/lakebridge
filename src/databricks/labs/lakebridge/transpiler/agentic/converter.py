@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -81,6 +82,8 @@ MAX_SKILLS_BYTES = 1000
 """The most bytes the custom skill paths take, as a JSON list."""
 FILES_PER_ADD = 500
 """The most files one `files:add` request takes."""
+FILES_PER_RUN = 500
+"""The most files one conversion run takes."""
 HTTP_TIMEOUT_SECONDS = 900
 """The HTTP timeout of the converter's client: uploading the sources and downloading the outputs can take minutes, past
 the SDK's default of 60 seconds."""
@@ -154,8 +157,8 @@ class AgenticConverter:
     """Uploads the sources to the user's workspace, converts them in a new migration project, and writes the results.
 
     Each conversion gets its own run folder, `/Users/<user>/migrations/<dialect>/run_<timestamp>`, holding the project,
-    the uploaded sources (`src/`) and the converted files (`converted/`). Runs convert up to the service's per-run limit,
-    one after another, until no file is left.
+    the uploaded sources (`src/`) and the converted files (`converted/`). Runs convert up to `FILES_PER_RUN` files, one
+    after another, each naming its files.
 
     A failed workspace call raises an `OSError`: the SDK's errors, network errors, timeouts and a failed token refresh
     all are one.
@@ -201,11 +204,11 @@ class AgenticConverter:
             self._delete_folder(run)
             raise
         self._upload(sources, run, project)
-        self._add_files(sources, run, project)
+        names = self._add_files(sources, run, project)
         logger.info(f"Converting {len(sources.relative_paths)} files in the migration project: {url}")
         error = None
         try:
-            self._convert(project, list(skill_paths))
+            self._convert(project, names, list(skill_paths))
         except AgenticConversionError as err:
             error = f"{err} The project: {url}"
         except KeyboardInterrupt as err:
@@ -307,51 +310,54 @@ class AgenticConverter:
             self._delete_project(project)
             raise AgenticConversionError(f"Could not upload the sources: {err}") from err
 
-    def _add_files(self, sources: SourceFiles, run: str, project: str) -> None:
+    def _add_files(self, sources: SourceFiles, run: str, project: str) -> list[str]:
+        """Adds the uploaded sources to the project; returns their project file names."""
         paths = [f"{run}/src/{path}" for path in sources.relative_paths]
+        names: list[str] = []
         try:
             for start in range(0, len(paths), FILES_PER_ADD):
                 refs = [
                     SourceFileRef(workspace=WorkspaceLocation(path=path))
                     for path in paths[start : start + FILES_PER_ADD]
                 ]
-                self._ws.genie_migrate.add_files(project, refs)
+                response = self._ws.genie_migrate.add_files(project, refs)
+                names.extend(file.name for file in response.files or [] if file.name)
         except OSError as err:
             self._delete_project(project)
             raise AgenticConversionError(f"Could not add the sources to the migration project: {err}") from err
+        return names
 
-    def _convert(self, project: str, skill_paths: list[str]) -> None:
-        """Runs conversions one after another, until no file needs converting."""
-        number = 0
-        while (operation := self._start_run(project, skill_paths)) is not None:
-            number += 1
-            self._check_run(self._wait(operation, number), number)
+    def _convert(self, project: str, names: list[str], skill_paths: list[str]) -> None:
+        """Converts the files in runs of up to `FILES_PER_RUN`, one after another, each naming its files."""
+        runs = math.ceil(len(names) / FILES_PER_RUN)
+        for number, start in enumerate(range(0, len(names), FILES_PER_RUN), start=1):
+            operation = self._start_run(project, names[start : start + FILES_PER_RUN], skill_paths)
+            self._check_run(self._wait(operation, number, runs), number)
 
-    def _start_run(self, project: str, skill_paths: list[str]) -> ConvertProjectFilesOperation | None:
-        """Starts the next conversion run, or returns None when no file needs converting."""
+    def _start_run(self, project: str, names: list[str], skill_paths: list[str]) -> ConvertProjectFilesOperation:
         try:
-            return self._ws.genie_migrate.convert_project_files(parent=project, skill_paths=skill_paths or None)
+            return self._ws.genie_migrate.convert_project_files(
+                parent=project, names=names, skill_paths=skill_paths or None
+            )
         except (AlreadyExists, ResourceAlreadyExists) as err:
             # A project runs one conversion at a time, and the active one isn't this command's to follow.
             msg = f"A conversion run is already active in the project, so another can't start yet ({err})."
             raise AgenticConversionError(msg) from err
         except OSError as err:
-            if isinstance(err, DatabricksError) and _no_files_need_conversion(err):
-                return None
             raise AgenticConversionError(f"Could not start a conversion run: {err}") from err
 
-    def _wait(self, operation: ConvertProjectFilesOperation, number: int) -> ConversionRun | None:
+    def _wait(self, operation: ConvertProjectFilesOperation, number: int, runs: int) -> ConversionRun | None:
         progress = None
         while not self._check(operation.done):
             current = _progress(operation.metadata())
             if current != progress:
-                logger.info(f"Conversion run {number}: {current[0]} of {current[1]} files finished.")
+                logger.info(f"Conversion run {number} of {runs}: {current[0]} of {current[1]} files finished.")
                 progress = current
             self._sleep(self._poll_seconds)
         run = operation.metadata()
         state = run.state.value.removeprefix("CONVERSION_RUN_STATE_") if run and run.state else "UNKNOWN"
         finished, total = _progress(run)
-        logger.info(f"Conversion run {number} ended {state}: {finished} of {total} files finished.")
+        logger.info(f"Conversion run {number} of {runs} ended {state}: {finished} of {total} files finished.")
         return run
 
     @staticmethod
