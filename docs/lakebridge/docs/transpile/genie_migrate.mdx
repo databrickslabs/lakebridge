@@ -1,54 +1,45 @@
 ---
 sidebar_position: 3
-title: Agentic Code Converter
+title: Genie Migrate
 ---
 
-# Agentic Code Converter
+# Genie Migrate
 
-`transpile --agentic true` converts your sources with the Databricks **agentic code converter** instead of an
-installed transpiler. It's the same `transpile` command, with the same flags, stored configuration and local output
-folder; the conversion runs in your Databricks workspace:
+`transpile --genie-migrate true` converts your sources with Databricks
+[Genie Migrate](https://docs.databricks.com/aws/en/migration/genie-migrate) instead of an installed transpiler. It's
+the same `transpile` command, with the same flags, stored configuration and local output folder; the conversion runs in
+your Databricks workspace:
 
 1. Lakebridge uploads your local sources to your workspace and creates a migration project for them.
 2. It converts every file, and waits until the conversion is done.
 3. It writes the converted files into `--output-folder`, and reports each file's result.
 
-For how the agentic code converter works, its supported sources and outputs, and how to review converted files, see
-the Databricks documentation:
-[AWS](https://docs.databricks.com/aws/en/migration/agentic-code-converter) |
-[Azure](https://learn.microsoft.com/azure/databricks/migration/agentic-code-converter) |
-[GCP](https://docs.databricks.com/gcp/en/migration/agentic-code-converter).
-
-## Requirements
-
-- A Databricks workspace where the agentic code converter is available. Lakebridge checks this before uploading
-  anything.
-- Workspace files enabled in that workspace.
-- A user identity: migration projects can't be created by a service principal.
-
-There's nothing to install: the agentic code converter doesn't need `install-transpile`.
+For how Genie Migrate converts code, its supported sources and outputs, and how to review converted files, see
+[AWS](https://docs.databricks.com/aws/en/migration/genie-migrate/convert) |
+[Azure](https://learn.microsoft.com/azure/databricks/migration/genie-migrate/convert) |
+[GCP](https://docs.databricks.com/gcp/en/migration/genie-migrate/convert).
 
 ## Usage
 
 ```bash
-databricks labs lakebridge transpile --agentic true \
+databricks labs lakebridge transpile --genie-migrate true \
   --input-source <local path> \
   --output-folder <local path> \
   --source-dialect <dialect> \
   --target-technology <SPARKSQL|PYSPARK>
 ```
 
-`--transpiler agentic` selects the agentic code converter too.
+`--transpiler genie-migrate` selects Genie Migrate too.
 
 | Flag | Description |
 |---|---|
-| `--agentic` | `true` to convert with the agentic code converter. |
+| `--genie-migrate` | `true` to convert with Genie Migrate. |
 | `--input-source` | Local path of the sources to convert: a file or a folder. |
 | `--output-folder` | Local folder the converted files are written to (see [Results](#results)). Files with the same names are overwritten. |
 | `--source-dialect` | The source dialect (see below). |
 | `--target-technology` | `SPARKSQL` for Databricks SQL queries, written as `.sql` files, or `PYSPARK` for Databricks notebooks. |
 | `--error-file-path` | (Optional) Local file that the files that weren't converted are appended to, with their errors. |
-| `--skills` | (Optional) Comma-separated workspace paths of custom skill folders for the conversion to use, at most 10. Without it, the converter finds your workspace skills itself. |
+| `--skills` | (Optional) Comma-separated workspace paths of custom skill folders for the conversion to use, at most 10. Without it, Genie Migrate finds your workspace skills itself. |
 
 Lakebridge prompts for the input source, output folder, source dialect and target technology when they aren't passed
 or stored in the `transpile` configuration. `--transpiler-config-path`, `--overrides-file`, `--skip-validation`,
@@ -76,7 +67,6 @@ Each conversion gets its own folder in your workspace home folder, holding the m
 └── converted/                                       the converted files
 ```
 
-- The upload leaves out dot folders and dotfiles, `node_modules`, `__pycache__` and Lakebridge Analyzer outputs.
 - One conversion takes up to 2000 files, converted in runs of up to 500, one after another.
 - Every conversion creates a new run folder and migration project; earlier ones aren't touched.
 
@@ -87,37 +77,6 @@ Converted files are written flat into `--output-folder`: `.sql` files for `SPARK
 Lakebridge logs each file's result and the migration project's URL, and prints the same summary table as the other
 transpilers. Files that weren't converted are counted as errors, and appended to `--error-file-path` with their error.
 
-It also writes `lakebridge-agentic-results.json` into `--output-folder`:
-
-```json
-{
-  "project_url": "https://<workspace>/editor/migrations/<id>",
-  "run_folder": "/Users/<you>/migrations/snowflake/run_2026-11-27_093000",
-  "source_dialect": "snowflake",
-  "target_technology": "SPARKSQL",
-  "completed": true,
-  "error": null,
-  "files": [
-    {
-      "source": "nested/orders.sql",
-      "status": "SUCCESS",
-      "output": "orders.sql",
-      "workspace_path": "/Users/<you>/migrations/snowflake/run_2026-11-27_093000/converted/orders.dbquery.ipynb",
-      "error": null
-    }
-  ]
-}
-```
-
-| Field | Meaning |
-|---|---|
-| `completed`, `error` | Whether the conversion ran to the end; if it didn't, why. |
-| `files[].source` | The source file, relative to `--input-source`. |
-| `files[].status` | `SUCCESS`, `PARTIAL_SUCCESS`, `ERROR` or `REVIEWED` once converted; `NOT_CONVERTED`, `QUEUED`, `IN_PROGRESS` or `STOPPED` when the conversion didn't get to it. |
-| `files[].output` | The file written into `--output-folder`, or `null` when nothing was written. |
-| `files[].workspace_path` | The converted file in the workspace. |
-| `files[].error` | The converter's error for the file, if any. |
-
 The command exits with a non-zero code when the conversion didn't run to the end; files that failed to convert don't
 change the exit code.
 
@@ -126,7 +85,7 @@ Pressing Ctrl+C stops Lakebridge from waiting; the conversion keeps running in t
 ## Example
 
 ```bash
-databricks labs lakebridge transpile --agentic true \
+databricks labs lakebridge transpile --genie-migrate true \
   --input-source ./sql --output-folder ./converted \
   --source-dialect snowflake --target-technology SPARKSQL
 ```
@@ -138,6 +97,5 @@ INFO  Conversion run 1 of 1: 0 of 2 files finished.
 INFO  Conversion run 1 of 1 ended COMPLETED: 2 of 2 files finished.
 INFO  nested/customers.sql: SUCCESS, written to converted/customers.sql
 INFO  orders.sql: SUCCESS, written to converted/orders.sql
-INFO  The results of each file: converted/lakebridge-agentic-results.json
 INFO  The migration project: https://<workspace>/editor/migrations/<id>
 ```

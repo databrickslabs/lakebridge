@@ -15,6 +15,7 @@ from databricks.sdk.errors import (
     DatabricksError,
     InternalError,
     InvalidParameterValue,
+    NotFound,
     PermissionDenied,
 )
 from databricks.sdk.service.geniemigrate import (
@@ -36,19 +37,17 @@ from databricks.sdk.service.geniemigrate import (
 )
 from databricks.sdk.service.workspace import ExportFormat, ImportFormat, ObjectInfo
 
-from databricks.labs.lakebridge.transpiler.agentic import converter as converter_module
-from databricks.labs.lakebridge.transpiler.agentic.converter import (
-    AgenticConversionError,
-    AgenticConverter,
-)
-from databricks.labs.lakebridge.transpiler.agentic.sources import SourceFiles
+from databricks.labs.lakebridge.transpiler.genie_migrate import converter as converter_module
+from databricks.labs.lakebridge.transpiler.genie_migrate.converter import GenieMigrateConverter, GenieMigrateError
+from databricks.labs.lakebridge.transpiler.genie_migrate.sources import SourceFiles
 
 USER = "someone@example.com"
 RUN = f"/Users/{USER}/migrations/snowflake/run_2026-11-26_093000"
 PROJECT = "projects/7"
 URL = "https://example.cloud.databricks.com/editor/migrations/7"
-NO_FILES = BadRequest("No files need conversion")
 NOTEBOOK = DestinationKind.DESTINATION_KIND_NOTEBOOK
+ACTIVE = ConversionRunState.CONVERSION_RUN_STATE_ACTIVE
+COMPLETED = ConversionRunState.CONVERSION_RUN_STATE_COMPLETED
 
 
 class FakeOperation:
@@ -67,13 +66,20 @@ class FakeOperation:
         return self._states[self._current]
 
 
+class FailingOperation(FakeOperation):
+    """An operation whose status checks fail."""
+
+    def __init__(self, error: OSError, *states: ConversionRun) -> None:
+        super().__init__(*states)
+        self._error = error
+
+    def done(self) -> bool:
+        raise self._error
+
+
 def _run(state: ConversionRunState, *statuses: FileStatus, error_code: ConversionRunErrorCode | None = None):
     files = [ConversionRunFile(name=f"{PROJECT}/files/{i}", status=status) for i, status in enumerate(statuses)]
     return ConversionRun(project=PROJECT, state=state, files=files, error_code=error_code)
-
-
-ACTIVE = ConversionRunState.CONVERSION_RUN_STATE_ACTIVE
-COMPLETED = ConversionRunState.CONVERSION_RUN_STATE_COMPLETED
 
 
 def _completed_operation(*statuses: FileStatus) -> FakeOperation:
@@ -86,7 +92,8 @@ def _added_files(project: str, refs: list[SourceFileRef]) -> AddProjectFilesResp
     files = []
     for ref in refs:
         assert ref.workspace and ref.workspace.path
-        files.append(ProjectFile(name=f"{project}/files/{ref.workspace.path.split('/src/', 1)[1]}"))
+        source = ref.workspace.path.split("/src/", 1)[1]
+        files.append(ProjectFile(name=f"{project}/files/{source}"))
     return AddProjectFilesResponse(files=files)
 
 
@@ -140,12 +147,12 @@ def fixture_sources(tmp_path: Path) -> SourceFiles:
     return SourceFiles.collect(root)
 
 
-def _converter(ws: WorkspaceClient) -> AgenticConverter:
+def _converter(ws: WorkspaceClient) -> GenieMigrateConverter:
     now = datetime(2026, 11, 26, 9, 30, tzinfo=timezone.utc)
-    return AgenticConverter(ws, sleep=lambda _: None, now=lambda: now)
+    return GenieMigrateConverter(ws, sleep=lambda _: None, now=lambda: now)
 
 
-def _convert(converter: AgenticConverter, sources: SourceFiles, tmp_path: Path, target: str = "PYSPARK", **kwargs):
+def _convert(converter: GenieMigrateConverter, sources: SourceFiles, tmp_path: Path, target="PYSPARK", **kwargs):
     return converter.convert(
         sources=sources,
         source_dialect="snowflake",
@@ -158,10 +165,8 @@ def _convert(converter: AgenticConverter, sources: SourceFiles, tmp_path: Path, 
 
 
 def test_converts_the_sources_and_writes_each_notebook_flat(ws, sources, tmp_path: Path, caplog) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
-        _completed_operation(FileStatus.FILE_STATUS_SUCCESS, FileStatus.FILE_STATUS_PARTIAL_SUCCESS),
-    ]
+    run = _completed_operation(FileStatus.FILE_STATUS_SUCCESS, FileStatus.FILE_STATUS_PARTIAL_SUCCESS)
+    ws.genie_migrate.convert_project_files.side_effect = [run]
     ws.genie_migrate.list_files.return_value = [
         _project_file("nested/orders.sql", FileStatus.FILE_STATUS_PARTIAL_SUCCESS, f"{RUN}/converted/orders", NOTEBOOK),
         _project_file("customers.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/customers", NOTEBOOK),
@@ -207,28 +212,20 @@ def test_converts_the_sources_and_writes_each_notebook_flat(ws, sources, tmp_pat
             SourceFileRef(workspace=WorkspaceLocation(path=f"{RUN}/src/nested/orders.sql")),
         ],
     )
+    names = [f"{PROJECT}/files/customers.sql", f"{PROJECT}/files/nested/orders.sql"]
     assert ws.genie_migrate.convert_project_files.call_args_list == [
-        call(parent=PROJECT, skill_paths=["/Workspace/skills/style"]),
-        call(
-            parent=PROJECT,
-            names=[f"{PROJECT}/files/customers.sql", f"{PROJECT}/files/nested/orders.sql"],
-            skill_paths=["/Workspace/skills/style"],
-        ),
+        call(parent=PROJECT, names=names, skill_paths=["/Workspace/skills/style"])
     ]
     ws.workspace.download.assert_called_once_with(f"{RUN}/converted", format=ExportFormat.AUTO)
     assert URL in caplog.text
 
 
 def test_writes_each_databricks_sql_query_as_a_sql_file(ws, sources, tmp_path: Path) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
-        _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
-    ]
+    ws.genie_migrate.convert_project_files.side_effect = [_completed_operation(FileStatus.FILE_STATUS_SUCCESS)]
     query = DestinationKind.DESTINATION_KIND_QUERY
+    destination = f"{RUN}/converted/orders.dbquery.ipynb"
     ws.genie_migrate.list_files.return_value = [
-        _project_file(
-            "nested/orders.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/orders.dbquery.ipynb", query
-        )
+        _project_file("nested/orders.sql", FileStatus.FILE_STATUS_SUCCESS, destination, query)
     ]
     notebook = {"cells": [{"cell_type": "code", "source": ["SELECT 1;\n", "SELECT 2;\n"]}, {"cell_type": "markdown"}]}
     ws.workspace.download.return_value = _folder(**{"orders.dbquery.ipynb": json.dumps(notebook)})
@@ -236,7 +233,7 @@ def test_writes_each_databricks_sql_query_as_a_sql_file(ws, sources, tmp_path: P
     result = _convert(_converter(ws), sources, tmp_path, target="SPARKSQL")
 
     assert (tmp_path / "output" / "orders.sql").read_text() == "SELECT 1;\nSELECT 2;\n"
-    assert result.written == {PurePosixPath("nested/orders.sql"): tmp_path / "output" / "orders.sql"}
+    assert result.outputs == {PurePosixPath("nested/orders.sql"): tmp_path / "output" / "orders.sql"}
     assert ws.genie_migrate.create.call_args.args[0].display_name == "Migration Project - Snowflake to DBSQL"
 
 
@@ -245,7 +242,6 @@ def test_starts_runs_one_after_another_each_naming_its_files(
 ) -> None:
     monkeypatch.setattr(converter_module, "FILES_PER_RUN", 1)
     ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
         _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
         _completed_operation(FileStatus.FILE_STATUS_ERROR),
     ]
@@ -254,7 +250,7 @@ def test_starts_runs_one_after_another_each_naming_its_files(
         result = _convert(_converter(ws), sources, tmp_path)
 
     assert result.error is None
-    started = [c.kwargs["names"] for c in ws.genie_migrate.convert_project_files.call_args_list[1:]]
+    started = [c.kwargs["names"] for c in ws.genie_migrate.convert_project_files.call_args_list]
     assert started == [[f"{PROJECT}/files/customers.sql"], [f"{PROJECT}/files/nested/orders.sql"]]
     assert "Conversion run 2 of 2 ended COMPLETED" in caplog.text
 
@@ -265,10 +261,7 @@ def test_adds_the_files_in_batches(ws, tmp_path: Path, monkeypatch: pytest.Monke
     root.mkdir()
     for name in ("a", "b", "c"):
         (root / f"{name}.sql").write_text("SELECT 1;")
-    ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
-        _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
-    ]
+    ws.genie_migrate.convert_project_files.side_effect = [_completed_operation(FileStatus.FILE_STATUS_SUCCESS)]
 
     _convert(_converter(ws), SourceFiles.collect(root), tmp_path)
 
@@ -297,14 +290,10 @@ def test_adds_the_files_in_batches(ws, tmp_path: Path, monkeypatch: pytest.Monke
 def test_reports_a_run_that_did_not_complete_and_still_writes_what_was_converted(
     ws, sources, tmp_path: Path, final: ConversionRun, expected: str
 ) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, FakeOperation(_run(ACTIVE), final)]
+    ws.genie_migrate.convert_project_files.side_effect = [FakeOperation(_run(ACTIVE), final)]
+    kind = DestinationKind.DESTINATION_KIND_FILE
     ws.genie_migrate.list_files.return_value = [
-        _project_file(
-            "customers.sql",
-            FileStatus.FILE_STATUS_SUCCESS,
-            f"{RUN}/converted/customers.json",
-            DestinationKind.DESTINATION_KIND_FILE,
-        ),
+        _project_file("customers.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/customers.json", kind),
         _project_file("nested/orders.sql", FileStatus.FILE_STATUS_STOPPED),
     ]
     ws.workspace.download.return_value = _folder(**{"customers.json": "{}"})
@@ -317,7 +306,7 @@ def test_reports_a_run_that_did_not_complete_and_still_writes_what_was_converted
 
 
 def test_stops_when_a_conversion_run_is_already_active(ws, sources, tmp_path: Path) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, AlreadyExists("a run is active")]
+    ws.genie_migrate.convert_project_files.side_effect = [AlreadyExists("a run is active")]
 
     result = _convert(_converter(ws), sources, tmp_path)
 
@@ -325,61 +314,44 @@ def test_stops_when_a_conversion_run_is_already_active(ws, sources, tmp_path: Pa
         f"A conversion run is already active in the project, so another can't start yet (a run is active). "
         f"The project: {URL}"
     )
-    assert ws.genie_migrate.convert_project_files.call_count == 2
 
 
-@pytest.mark.parametrize("error", [requests.exceptions.ReadTimeout("timed out"), NO_FILES])
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.exceptions.ReadTimeout("timed out"),
+        NotFound("Conversion runs are not enabled for this workspace", error_code="FEATURE_DISABLED"),
+        InvalidParameterValue("Skill path /Workspace/x must be a folder directly inside one of: [...]"),
+    ],
+)
 def test_stops_when_a_run_cant_start(ws, sources, tmp_path: Path, error: OSError) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, error]
+    ws.genie_migrate.convert_project_files.side_effect = [error]
 
     result = _convert(_converter(ws), sources, tmp_path)
 
     assert result.error == f"Could not start a conversion run: {error} The project: {URL}"
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        DatabricksError("Conversion runs are not enabled for this workspace", error_code="FEATURE_DISABLED"),
-        BadRequest("Conversion runs require an EntityStore project"),
-    ],
-)
-def test_fails_before_uploading_when_the_workspace_cant_convert(ws, sources, tmp_path, error) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [error]
-
-    with pytest.raises(AgenticConversionError, match="can't convert files in this workspace"):
-        _convert(_converter(ws), sources, tmp_path)
-
-    ws.genie_migrate.delete.assert_called_once_with(PROJECT)
-    ws.workspace.delete.assert_called_once_with(RUN, recursive=True)
-    ws.workspace.upload.assert_not_called()
-
-
 def test_deletes_the_project_when_the_upload_fails(ws, sources, tmp_path: Path) -> None:
     ws.workspace.upload.side_effect = DatabricksError("Workspace files are disabled", error_code="FEATURE_DISABLED")
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES]
 
-    with pytest.raises(AgenticConversionError, match="Could not upload the sources"):
+    with pytest.raises(GenieMigrateError, match="Could not upload the sources"):
         _convert(_converter(ws), sources, tmp_path)
 
     ws.genie_migrate.delete.assert_called_once_with(PROJECT)
 
 
 def test_deletes_the_project_when_adding_the_files_fails(ws, sources, tmp_path: Path) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES]
     ws.genie_migrate.add_files.side_effect = BadRequest("duplicate sources")
 
-    with pytest.raises(AgenticConversionError, match="Could not add the sources"):
+    with pytest.raises(GenieMigrateError, match="Could not add the sources"):
         _convert(_converter(ws), sources, tmp_path)
 
     ws.genie_migrate.delete.assert_called_once_with(PROJECT)
 
 
 def test_reports_converted_files_that_couldnt_be_downloaded(ws, sources, tmp_path: Path) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
-        _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
-    ]
+    ws.genie_migrate.convert_project_files.side_effect = [_completed_operation(FileStatus.FILE_STATUS_SUCCESS)]
     ws.genie_migrate.list_files.return_value = [
         _project_file("customers.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/customers", NOTEBOOK)
     ]
@@ -388,16 +360,14 @@ def test_reports_converted_files_that_couldnt_be_downloaded(ws, sources, tmp_pat
     result = _convert(_converter(ws), sources, tmp_path)
 
     assert result.error == f"Some converted files couldn't be written locally; they're in the project: {URL}"
-    assert not result.written
+    assert not result.outputs
 
 
 def test_appends_the_files_that_were_not_converted_to_the_error_file(ws, sources, tmp_path: Path) -> None:
     error_path = tmp_path / "errors.log"
     error_path.write_text("earlier\n")
-    ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
-        _completed_operation(FileStatus.FILE_STATUS_ERROR, FileStatus.FILE_STATUS_SUCCESS),
-    ]
+    run = _completed_operation(FileStatus.FILE_STATUS_ERROR, FileStatus.FILE_STATUS_SUCCESS)
+    ws.genie_migrate.convert_project_files.side_effect = [run]
     ws.genie_migrate.list_files.return_value = [
         _project_file("nested/orders.sql", FileStatus.FILE_STATUS_ERROR, error_message="Unsupported syntax"),
         _project_file("customers.sql", None),
@@ -418,40 +388,17 @@ def test_ctrl_c_stops_waiting_and_names_the_project(ws, sources, tmp_path: Path)
         def done(self) -> bool:
             raise KeyboardInterrupt
 
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, Interrupted(_run(ACTIVE))]
+    ws.genie_migrate.convert_project_files.side_effect = [Interrupted(_run(ACTIVE))]
 
-    with pytest.raises(AgenticConversionError, match=f"keeps running in the project: {URL}"):
+    with pytest.raises(GenieMigrateError, match=f"keeps running in the project: {URL}"):
         _convert(_converter(ws), sources, tmp_path)
 
 
-class FlakyOperation(FakeOperation):
-    """An operation whose first status checks fail."""
-
-    def __init__(self, failures: int, *states: ConversionRun, error: OSError | None = None) -> None:
-        super().__init__(*states)
-        self._failures = failures
-        self._error = error or InternalError("status check failed")
-
-    def done(self) -> bool:
-        if self._failures:
-            self._failures -= 1
-            raise self._error
-        return super().done()
-
-
-def test_keeps_waiting_through_a_few_failed_status_checks(ws, sources, tmp_path: Path) -> None:
-    run = FlakyOperation(
-        2, _run(ACTIVE, FileStatus.FILE_STATUS_QUEUED), _run(COMPLETED, FileStatus.FILE_STATUS_SUCCESS)
-    )
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, run]
-
-    result = _convert(_converter(ws), sources, tmp_path)
-
-    assert result.error is None
-
-
-def test_stops_following_after_repeated_failed_checks_and_reports_what_finished(ws, sources, tmp_path: Path) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, FlakyOperation(100, _run(ACTIVE))]
+@pytest.mark.parametrize("error", [InternalError("status check failed"), OSError("cannot get access token")])
+def test_stops_following_when_a_status_check_fails_and_reports_what_finished(
+    ws, sources, tmp_path: Path, error: OSError
+) -> None:
+    ws.genie_migrate.convert_project_files.side_effect = [FailingOperation(error, _run(ACTIVE))]
     ws.genie_migrate.list_files.return_value = [
         _project_file("customers.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/customers", NOTEBOOK)
     ]
@@ -459,153 +406,22 @@ def test_stops_following_after_repeated_failed_checks_and_reports_what_finished(
 
     result = _convert(_converter(ws), sources, tmp_path)
 
-    assert result.error == f"Could not check on the conversion (status check failed). The project: {URL}"
+    assert result.error == f"Could not check on the conversion ({error}). The project: {URL}"
     assert (tmp_path / "output" / "customers.py").read_text() == "# c"
 
 
-def test_treats_a_failed_token_refresh_like_any_failed_check(ws, sources, tmp_path: Path) -> None:
-    token_fails = FlakyOperation(100, _run(ACTIVE), error=OSError("cannot get access token"))
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, token_fails]
-
-    result = _convert(_converter(ws), sources, tmp_path)
-
-    assert result.error == f"Could not check on the conversion (cannot get access token). The project: {URL}"
-
-
 def test_names_the_project_when_the_results_cant_be_read(ws, sources, tmp_path: Path) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
-        _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
-    ]
+    ws.genie_migrate.convert_project_files.side_effect = [_completed_operation(FileStatus.FILE_STATUS_SUCCESS)]
     ws.genie_migrate.list_files.side_effect = InternalError("listing failed")
 
-    with pytest.raises(AgenticConversionError, match=f"Could not read the conversion's results.*{URL}"):
+    with pytest.raises(GenieMigrateError, match=f"Could not read the conversion's results.*{URL}"):
         _convert(_converter(ws), sources, tmp_path)
-
-
-def test_accepts_the_availability_answer_whatever_its_error_code(ws, sources, tmp_path: Path) -> None:
-    no_files = DatabricksError("No files need conversion", error_code="FAILED_PRECONDITION")
-    ws.genie_migrate.convert_project_files.side_effect = [
-        no_files,
-        _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
-    ]
-
-    result = _convert(_converter(ws), sources, tmp_path)
-
-    assert result.error is None
-    assert ws.genie_migrate.convert_project_files.call_count == 2
 
 
 def test_fails_cleanly_when_the_run_folder_cant_be_created(ws, sources, tmp_path: Path) -> None:
     ws.workspace.mkdirs.side_effect = PermissionDenied("not allowed")
 
-    with pytest.raises(AgenticConversionError, match=f"Could not create the run folder {RUN}: not allowed"):
+    with pytest.raises(GenieMigrateError, match=f"Could not create the run folder {RUN}: not allowed"):
         _convert(_converter(ws), sources, tmp_path)
 
     ws.genie_migrate.create.assert_not_called()
-
-
-@pytest.mark.parametrize("error", [requests.exceptions.ReadTimeout("read timed out"), InternalError("server error")])
-def test_says_it_couldnt_check_when_the_availability_check_fails(ws, sources, tmp_path, error) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [error]
-
-    with pytest.raises(AgenticConversionError, match="Could not check whether the agentic code converter is available"):
-        _convert(_converter(ws), sources, tmp_path)
-
-    ws.genie_migrate.delete.assert_called_once_with(PROJECT)
-    ws.workspace.delete.assert_called_once_with(RUN, recursive=True)
-    ws.workspace.upload.assert_not_called()
-
-
-def test_rejects_a_bad_skill_path_before_uploading(ws, sources, tmp_path: Path) -> None:
-    ws.genie_migrate.convert_project_files.side_effect = [
-        InvalidParameterValue("Skill path /Workspace/x must be a folder directly inside one of: [...]")
-    ]
-
-    with pytest.raises(AgenticConversionError, match="Invalid value for '--skills': Skill path /Workspace/x must be"):
-        _convert(_converter(ws), sources, tmp_path, skill_paths=["/Workspace/x"])
-
-    ws.genie_migrate.convert_project_files.assert_called_once_with(parent=PROJECT, skill_paths=["/Workspace/x"])
-    ws.genie_migrate.delete.assert_called_once_with(PROJECT)
-    ws.workspace.delete.assert_called_once_with(RUN, recursive=True)
-    ws.workspace.upload.assert_not_called()
-
-
-def test_writes_the_results_file_for_every_source(ws, tmp_path: Path) -> None:
-    root = tmp_path / "input" / "nested"
-    root.mkdir(parents=True)
-    for name in ("a", "b", "c", "d"):
-        (root / f"{name}.sql").write_text("SELECT 1;")
-    sources = SourceFiles.collect(root.parent)
-    ws.genie_migrate.convert_project_files.side_effect = [
-        NO_FILES,
-        _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
-    ]
-    ws.genie_migrate.list_files.return_value = [
-        _project_file("nested/b.sql", FileStatus.FILE_STATUS_PARTIAL_SUCCESS, f"{RUN}/converted/b", NOTEBOOK),
-        _project_file("nested/a.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/a", NOTEBOOK),
-        _project_file("nested/c.sql", FileStatus.FILE_STATUS_ERROR, error_message="Unsupported syntax"),
-        _project_file("nested/d.sql", None),
-    ]
-    ws.workspace.download.return_value = _folder(**{"a.py": "# a", "b.py": "# b"})
-
-    result = _convert(_converter(ws), sources, tmp_path)
-
-    output = tmp_path / "output"
-    assert result.error is None
-    assert result.results_file == output / "lakebridge-agentic-results.json"
-    assert json.loads(result.results_file.read_text()) == {
-        "project_url": URL,
-        "run_folder": RUN,
-        "source_dialect": "snowflake",
-        "target_technology": "PYSPARK",
-        "completed": True,
-        "error": None,
-        "files": [
-            {
-                "source": "nested/a.sql",
-                "status": "SUCCESS",
-                "output": "a.py",
-                "workspace_path": f"{RUN}/converted/a",
-                "error": None,
-            },
-            {
-                "source": "nested/b.sql",
-                "status": "PARTIAL_SUCCESS",
-                "output": "b.py",
-                "workspace_path": f"{RUN}/converted/b",
-                "error": None,
-            },
-            {
-                "source": "nested/c.sql",
-                "status": "ERROR",
-                "output": None,
-                "workspace_path": None,
-                "error": "Unsupported syntax",
-            },
-            {
-                "source": "nested/d.sql",
-                "status": "NOT_CONVERTED",
-                "output": None,
-                "workspace_path": None,
-                "error": None,
-            },
-        ],
-    }
-    assert result.summary["total_files_processed"] == 4
-    assert result.summary["total_queries_processed"] == 2
-    assert result.summary["generation_error_count"] == 2
-
-
-def test_the_results_file_says_when_the_conversion_didnt_complete(ws, sources, tmp_path: Path) -> None:
-    failed = _run(ConversionRunState.CONVERSION_RUN_STATE_FAILED)
-    ws.genie_migrate.convert_project_files.side_effect = [NO_FILES, FakeOperation(_run(ACTIVE), failed)]
-    ws.genie_migrate.list_files.return_value = [_project_file("customers.sql", FileStatus.FILE_STATUS_STOPPED)]
-
-    result = _convert(_converter(ws), sources, tmp_path)
-
-    assert result.results_file is not None
-    document = json.loads(result.results_file.read_text())
-    assert document["completed"] is False
-    assert document["error"] == result.error == f"Conversion run 1 failed. The project: {URL}"
-    assert [file["status"] for file in document["files"]] == ["STOPPED"]

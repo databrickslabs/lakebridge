@@ -5,8 +5,8 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from databricks.labs.lakebridge.transpiler.agentic import sources
-from databricks.labs.lakebridge.transpiler.agentic.sources import SourceFiles, SourceFilesError
+from databricks.labs.lakebridge.transpiler.genie_migrate import sources
+from databricks.labs.lakebridge.transpiler.genie_migrate.sources import SourceFiles, SourceFilesError
 
 
 def _write(root: Path, *paths: str) -> None:

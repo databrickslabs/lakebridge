@@ -10,7 +10,7 @@ from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service.geniemigrate import DestinationKind
 from databricks.sdk.service.workspace import ExportFormat
 
-from databricks.labs.lakebridge.transpiler.agentic.outputs import ConvertedFile, OutputWriter
+from databricks.labs.lakebridge.transpiler.genie_migrate.outputs import ConvertedFile, OutputWriter
 
 CONVERTED = "/Users/someone@example.com/migrations/snowflake/run_1/converted"
 NOTEBOOK = DestinationKind.DESTINATION_KIND_NOTEBOOK

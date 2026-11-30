@@ -17,8 +17,17 @@ entries. More files would need several archives."""
 EXCLUDED_DIRS = frozenset({"node_modules", "__pycache__"})
 """Dependency folders left out of the upload, never walked. Every dot folder is left out too (`.git`, `.venv`, …)."""
 
-EXCLUDED_FILES = frozenset({"analyzer-output.xlsx", "analyzer-output.json"})
-"""Files left out at any depth, besides every dotfile (`.DS_Store`, …): the Analyzer's outputs."""
+EXCLUDED_FILES = frozenset(
+    {
+        "Thumbs.db",
+        "analyzer-output.xlsx",
+        "analyzer-output.json",
+        # Left behind when an analyzer run is killed.
+        "analyzer-output.xlsx.source_file_names.txt",
+    }
+)
+"""Files left out at any depth, besides every dotfile (`.DS_Store`, …): OS cruft and the Analyzer's outputs, as in the
+desktop app."""
 
 
 class SourceFilesError(ValueError):
@@ -36,14 +45,15 @@ class SourceFiles:
 
     @classmethod
     def collect(cls, input_source: Path) -> "SourceFiles":
-        """The files to upload from `input_source`, a file or a folder; fails on inputs the converter can't take."""
+        """The files to upload from `input_source`, a file or a folder; fails on inputs Genie Migrate can't take."""
         relative: tuple[PurePosixPath, ...]
         if input_source.is_file():
             root = input_source.parent
             relative = (PurePosixPath(input_source.name),)
         else:
             root = input_source
-            relative = tuple(PurePosixPath(path.relative_to(root).as_posix()) for path in _walk(root))
+            paths = [path.relative_to(root) for path in _walk(root)]
+            relative = tuple(PurePosixPath(path.as_posix()) for path in paths)
         files = cls(root, relative)
         files._check()
         return files

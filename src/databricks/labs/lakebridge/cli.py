@@ -40,18 +40,18 @@ from databricks.labs.lakebridge.reconcile.recon_config import (
     RECONCILE_OPERATION_NAME,
 )
 from databricks.labs.lakebridge.reconcile.runner import ReconcileRunner
-from databricks.labs.lakebridge.transpiler.agentic.converter import (
-    AGENTIC_TRANSPILER,
+from databricks.labs.lakebridge.transpiler.describe import TranspilersDescription
+from databricks.labs.lakebridge.transpiler.execute import transpile as do_transpile
+from databricks.labs.lakebridge.transpiler.genie_migrate.converter import (
+    GENIE_MIGRATE_TRANSPILER,
     HTTP_TIMEOUT_SECONDS,
     SOURCE_DIALECTS,
     TARGET_TECHNOLOGIES,
-    AgenticConversionError,
-    AgenticConverter,
+    GenieMigrateConverter,
+    GenieMigrateError,
     validate_skill_paths,
 )
-from databricks.labs.lakebridge.transpiler.agentic.sources import SourceFiles, SourceFilesError
-from databricks.labs.lakebridge.transpiler.describe import TranspilersDescription
-from databricks.labs.lakebridge.transpiler.execute import transpile as do_transpile
+from databricks.labs.lakebridge.transpiler.genie_migrate.sources import SourceFiles, SourceFilesError
 from databricks.labs.lakebridge.transpiler.lsp.lsp_engine import LSPEngine
 from databricks.labs.lakebridge.transpiler.repository import TranspilerRepository
 from databricks.labs.lakebridge.transpiler.switch_runner import SwitchRunner
@@ -127,12 +127,12 @@ def transpile(  # pylint: disable=too-many-arguments
     skip_validation: str | None = None,
     catalog_name: str | None = None,
     schema_name: str | None = None,
-    agentic: str | None = None,
+    genie_migrate: str | None = None,
     transpiler: str | None = None,
     skills: str | None = None,
     ctx: ApplicationContext | None = None,
     transpiler_repository: TranspilerRepository = TranspilerRepository.user_home(),
-    agentic_converter: AgenticConverter | None = None,
+    genie_migrate_converter: GenieMigrateConverter | None = None,
 ):
     """Transpiles source dialect to databricks dialect"""
     if ctx is None:
@@ -141,8 +141,8 @@ def transpile(  # pylint: disable=too-many-arguments
     logger.debug(f"Preconfigured transpiler config: {ctx.transpile_config!r}")
     ctx.add_user_agent_extra("cmd", "execute-transpile")
     checker = _TranspileConfigChecker(ctx.transpile_config, ctx.prompts, transpiler_repository)
-    if _use_agentic_converter(agentic, transpiler):
-        _warn_not_applicable_to_agentic(
+    if _use_genie_migrate(genie_migrate, transpiler):
+        _warn_not_applicable_to_genie_migrate(
             {
                 "--transpiler-config-path": transpiler_config_path,
                 "--overrides-file": overrides_file,
@@ -156,10 +156,10 @@ def transpile(  # pylint: disable=too-many-arguments
         checker.use_input_source(input_source)
         checker.use_output_folder(output_folder)
         checker.use_error_file_path(error_file_path)
-        _transpile_agentic(ctx, checker, skills, agentic_converter)
+        _transpile_genie_migrate(ctx, checker, skills, genie_migrate_converter)
         return
     if skills is not None:
-        raise_validation_exception("'--skills' only applies to the agentic code converter, with '--agentic true'.")
+        raise_validation_exception("'--skills' only applies to Genie Migrate, with '--genie-migrate true'.")
     checker.use_transpiler_config_path(transpiler_config_path)
     checker.use_source_dialect(source_dialect)
     checker.use_overrides_file(overrides_file)
@@ -178,53 +178,58 @@ def transpile(  # pylint: disable=too-many-arguments
     print(json.dumps(result))
 
 
-def _use_agentic_converter(agentic: str | None, transpiler: str | None) -> bool:
-    """Whether `--agentic` or `--transpiler` selects the agentic code converter; conflicting values are an error."""
-    agentic_flag = None
-    if agentic is not None:
-        if agentic.lower() not in {"true", "false"}:
-            raise_validation_exception(f"Invalid value for '--agentic': {agentic!r} must be 'true' or 'false'.")
-        agentic_flag = agentic.lower() == "true"
-    if transpiler is not None and transpiler.lower() != AGENTIC_TRANSPILER:
+def _use_genie_migrate(genie_migrate: str | None, transpiler: str | None) -> bool:
+    """Whether `--genie-migrate` or `--transpiler` selects Genie Migrate; conflicting values are an error."""
+    genie_migrate_flag = None
+    if genie_migrate is not None:
+        if genie_migrate.lower() not in {"true", "false"}:
+            msg = f"Invalid value for '--genie-migrate': {genie_migrate!r} must be 'true' or 'false'."
+            raise_validation_exception(msg)
+        genie_migrate_flag = genie_migrate.lower() == "true"
+    if transpiler is not None and transpiler.lower() != GENIE_MIGRATE_TRANSPILER:
         msg = (
-            f"Invalid value for '--transpiler': {transpiler!r}, the only value is {AGENTIC_TRANSPILER!r}. Select an "
+            f"Invalid value for '--transpiler': {transpiler!r}, the only value is {GENIE_MIGRATE_TRANSPILER!r}. Select an "
             "installed transpiler with '--transpiler-config-path' or '--source-dialect'."
         )
         raise_validation_exception(msg)
-    if agentic_flag is False and transpiler is not None:
-        raise_validation_exception("Conflicting values: '--agentic false' and '--transpiler agentic'.")
-    return bool(agentic_flag) or transpiler is not None
+    if genie_migrate_flag is False and transpiler is not None:
+        raise_validation_exception("Conflicting values: '--genie-migrate false' and '--transpiler genie-migrate'.")
+    return bool(genie_migrate_flag) or transpiler is not None
 
 
-def _warn_not_applicable_to_agentic(flags: Mapping[str, str | None]) -> None:
-    """Stored configurations keep working with the agentic code converter: settings it doesn't use are ignored."""
+def _warn_not_applicable_to_genie_migrate(flags: Mapping[str, str | None]) -> None:
+    """Stored configurations keep working with Genie Migrate: settings it doesn't use are ignored."""
     for flag, value in flags.items():
         if value is not None:
-            logger.warning(f"Ignoring {flag}: it doesn't apply to the agentic code converter.")
+            logger.warning(f"Ignoring {flag}: it doesn't apply to Genie Migrate.")
 
 
-def _transpile_agentic(
+def _transpile_genie_migrate(
     ctx: ApplicationContext,
     checker: "_TranspileConfigChecker",
     skills: str | None,
-    converter: AgenticConverter | None,
+    converter: GenieMigrateConverter | None,
 ) -> None:
     skill_paths = validate_skill_paths(skills) if skills is not None else []
-    config, target_technology = checker.check_agentic()
+    config, target_technology = checker.check_genie_migrate()
     assert config.input_source is not None and config.output_folder is not None and config.source_dialect is not None
     try:
         sources = SourceFiles.collect(Path(config.input_source))
     except SourceFilesError as err:
         raise_validation_exception(str(err))
-    ctx.add_user_agent_extra("transpiler_source_tech", make_alphanum_or_semver(config.source_dialect))
-    ctx.add_user_agent_extra("transpiler_plugin_name", AGENTIC_TRANSPILER)
-    ctx.add_user_agent_extra("transpiler_target_tech", make_alphanum_or_semver(target_technology))
-    ctx.add_user_agent_extra("transpiler_file_count", str(len(sources.relative_paths)))
+    source_tech = make_alphanum_or_semver(config.source_dialect)
+    target_tech = make_alphanum_or_semver(target_technology)
+    file_count = len(sources.relative_paths)
+    ctx.add_user_agent_extra("transpiler_source_tech", source_tech)
+    ctx.add_user_agent_extra("transpiler_plugin_name", GENIE_MIGRATE_TRANSPILER)
+    ctx.add_user_agent_extra("transpiler_target_tech", target_tech)
+    ctx.add_user_agent_extra("transpiler_file_count", str(file_count))
     if converter is None:
         # Created after the User-Agent extras, which replace the context's client.
         client_config = ctx.workspace_client.config.copy()
         client_config.http_timeout_seconds = HTTP_TIMEOUT_SECONDS
-        converter = AgenticConverter(WorkspaceClient(config=client_config))
+        client = WorkspaceClient(config=client_config)
+        converter = GenieMigrateConverter(client)
     user_name = ctx.current_user.user_name
     if not user_name:
         raise_validation_exception("Could not resolve the current workspace user.")
@@ -238,7 +243,7 @@ def _transpile_agentic(
             error_path=config.error_path,
             skill_paths=skill_paths,
         )
-    except (AgenticConversionError, OSError) as err:
+    except (GenieMigrateError, OSError) as err:
         # Blueprint logs an exception a command raises but exits 0; a conversion that didn't finish exits 1.
         logger.error(str(err))
         sys.exit(1)
@@ -706,19 +711,19 @@ class _TranspileConfigChecker:
         logger.debug(f"Validated config: {config!r}")
         return config, engine
 
-    def check_agentic(self) -> tuple[TranspileConfig, str]:
-        """Checks the settings the agentic code converter uses; returns them with the target technology."""
-        logger.debug(f"Checking config for the agentic code converter: {self._config!r}")
+    def check_genie_migrate(self) -> tuple[TranspileConfig, str]:
+        """Checks the settings Genie Migrate uses; returns them with the target technology."""
+        logger.debug(f"Checking config for Genie Migrate: {self._config!r}")
         self._check_input_source()
         self._check_output_folder()
         self._check_error_file_path()
-        source_dialect = self._check_agentic_source_dialect()
-        target_technology = self._check_agentic_target_technology()
+        source_dialect = self._check_genie_migrate_source_dialect()
+        target_technology = self._check_genie_migrate_target_technology()
         config = dataclasses.replace(self._config, source_dialect=source_dialect)
         logger.debug(f"Validated config: {config!r}, target technology: {target_technology!r}")
         return config, target_technology
 
-    def _check_agentic_source_dialect(self) -> str:
+    def _check_genie_migrate_source_dialect(self) -> str:
         supported_dialects = ", ".join(sorted(SOURCE_DIALECTS))
         override = self._source_dialect_override
         if override is not None:
@@ -731,13 +736,13 @@ class _TranspileConfigChecker:
             return self._prompts.choice("Select the source dialect:", sorted(SOURCE_DIALECTS))
         if configured not in SOURCE_DIALECTS:
             msg = (
-                f"Invalid configured source dialect for the agentic code converter: {configured!r} "
+                f"Invalid configured source dialect for Genie Migrate: {configured!r} "
                 f"(supported dialects: {supported_dialects}); pass '--source-dialect' to override it."
             )
             raise_validation_exception(msg)
         return configured
 
-    def _check_agentic_target_technology(self) -> str:
+    def _check_genie_migrate_target_technology(self) -> str:
         supported_targets = ", ".join(TARGET_TECHNOLOGIES)
         override = self._target_technology_override
         if override is not None:
@@ -751,7 +756,7 @@ class _TranspileConfigChecker:
             return self._prompts.choice("Select the target technology:", list(TARGET_TECHNOLOGIES))
         if not isinstance(configured, str) or configured.upper() not in TARGET_TECHNOLOGIES:
             msg = (
-                f"Invalid configured target technology for the agentic code converter: {configured!r} (must be one of: "
+                f"Invalid configured target technology for Genie Migrate: {configured!r} (must be one of: "
                 f"{supported_targets}); pass '--target-technology' to override it."
             )
             raise_validation_exception(msg)

@@ -46,9 +46,12 @@ class OutputWriter:
         if not files:
             return {}, []
         try:
-            entries = _top_level_entries(self._ws.workspace.download(converted_folder, format=ExportFormat.AUTO).read())
+            download = self._ws.workspace.download(converted_folder, format=ExportFormat.AUTO)
+            archive = download.read()
+            entries = _top_level_entries(archive)
         except (OSError, zipfile.BadZipFile) as err:
             return {}, [f"Could not download the converted files from {converted_folder}: {err}"]
+        self._output_folder.mkdir(parents=True, exist_ok=True)
         written: dict[PurePosixPath, Path] = {}
         errors: list[str] = []
         for file in files:
@@ -57,8 +60,9 @@ class OutputWriter:
                 errors.append(f"The download of {converted_folder} doesn't have {file.destination}.")
                 continue
             name, content = local
-            written[file.source] = self._output_folder / name
-            written[file.source].write_bytes(content)
+            path = self._output_folder / name
+            path.write_bytes(content)
+            written[file.source] = path
         return written, errors
 
 
@@ -88,7 +92,12 @@ def _local_file(file: ConvertedFile, entries: dict[str, bytes]) -> tuple[str, by
 
 def _query_sql(notebook_json: bytes) -> bytes:
     """A query's SQL: the code cells of the notebook it downloads as, in order."""
-    cells = json.loads(notebook_json).get("cells", [])
-    sources = ["".join(cell.get("source", "")) for cell in cells if cell.get("cell_type") == "code"]
+    notebook = json.loads(notebook_json)
+    sources = []
+    for cell in notebook.get("cells", []):
+        if cell.get("cell_type") == "code":
+            # A cell's source is a string or a list of lines.
+            lines = cell.get("source", "")
+            sources.append("".join(lines))
     sql = "\n\n".join(source.rstrip("\n") for source in sources if source.strip())
     return f"{sql}\n".encode() if sql else b""

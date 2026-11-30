@@ -12,10 +12,10 @@ from databricks.sdk.service.iam import User
 from databricks.labs.lakebridge import cli
 from databricks.labs.lakebridge.config import TranspileConfig
 from databricks.labs.lakebridge.contexts.application import ApplicationContext
-from databricks.labs.lakebridge.transpiler.agentic.converter import (
-    AgenticConversionError,
-    AgenticConversionResult,
-    AgenticConverter,
+from databricks.labs.lakebridge.transpiler.genie_migrate.converter import (
+    GenieMigrateConverter,
+    GenieMigrateError,
+    GenieMigrateResult,
 )
 
 SUMMARY: dict[str, int | str | None] = {
@@ -47,20 +47,25 @@ def fixture_ctx() -> ApplicationContext:
 
 
 @pytest.fixture(name="converter")
-def fixture_converter() -> AgenticConverter:
-    agentic = create_autospec(AgenticConverter, instance=True)
-    agentic.convert.return_value = AgenticConversionResult(dict(SUMMARY))
-    return agentic
+def fixture_converter() -> GenieMigrateConverter:
+    converter = create_autospec(GenieMigrateConverter, instance=True)
+    converter.convert.return_value = GenieMigrateResult(dict(SUMMARY))
+    return converter
 
 
-def _transpile(ctx: ApplicationContext, converter: AgenticConverter, **kwargs) -> None:
-    cli.transpile(w=create_autospec(WorkspaceClient), ctx=ctx, agentic_converter=converter, **kwargs)
+def _transpile(ctx: ApplicationContext, converter: GenieMigrateConverter, **kwargs) -> None:
+    cli.transpile(w=create_autospec(WorkspaceClient), ctx=ctx, genie_migrate_converter=converter, **kwargs)
 
 
 @pytest.mark.parametrize(
-    "selection", [{"agentic": "true"}, {"transpiler": "agentic"}, {"agentic": "TRUE", "transpiler": "Agentic"}]
+    "selection",
+    [
+        {"genie_migrate": "true"},
+        {"transpiler": "genie-migrate"},
+        {"genie_migrate": "TRUE", "transpiler": "Genie-Migrate"},
+    ],
 )
-def test_converts_with_the_agentic_code_converter(ctx, converter, input_source, tmp_path, capsys, selection) -> None:
+def test_converts_with_genie_migrate(ctx, converter, input_source, tmp_path, capsys, selection) -> None:
     _transpile(
         ctx,
         converter,
@@ -85,7 +90,7 @@ def test_converts_with_the_agentic_code_converter(ctx, converter, input_source, 
     ctx.add_user_agent_extra.assert_has_calls(
         [
             call("transpiler_source_tech", "snowflake"),
-            call("transpiler_plugin_name", "agentic"),
+            call("transpiler_plugin_name", "genie-migrate"),
             call("transpiler_target_tech", "PYSPARK"),
             call("transpiler_file_count", "1"),
         ]
@@ -101,7 +106,7 @@ def test_uses_the_stored_configuration_and_prompts_for_what_is_missing(ctx, conv
     )
     ctx.prompts = MockPrompts({r"Select the source dialect": "2"})
 
-    _transpile(ctx, converter, agentic="true")
+    _transpile(ctx, converter, genie_migrate="true")
 
     kwargs = converter.convert.call_args.kwargs
     assert kwargs["source_dialect"] == "oracle"
@@ -115,7 +120,7 @@ def test_prompts_for_the_target_technology(ctx, converter, input_source, tmp_pat
     _transpile(
         ctx,
         converter,
-        agentic="true",
+        genie_migrate="true",
         source_dialect="mssql",
         input_source=str(input_source),
         output_folder=str(tmp_path),
@@ -129,7 +134,7 @@ def test_ignores_settings_that_dont_apply_with_a_warning(ctx, converter, input_s
         _transpile(
             ctx,
             converter,
-            agentic="true",
+            genie_migrate="true",
             source_dialect="snowflake",
             target_technology="SPARKSQL",
             input_source=str(input_source),
@@ -146,13 +151,13 @@ def test_ignores_settings_that_dont_apply_with_a_warning(ctx, converter, input_s
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
-        ({"agentic": "yes"}, "Invalid value for '--agentic'"),
+        ({"genie_migrate": "yes"}, "Invalid value for '--genie-migrate'"),
         ({"transpiler": "bladebridge"}, "Invalid value for '--transpiler': 'bladebridge'"),
-        ({"agentic": "false", "transpiler": "agentic"}, "Conflicting values"),
-        ({"agentic": "true", "source_dialect": "netezza"}, "'netezza' must be one of: bigquery, mssql, oracle"),
-        ({"agentic": "true", "target_technology": "SCALA"}, "'--target-technology': 'SCALA' must be one of"),
-        ({"agentic": "true", "skills": " , "}, "no skill folder given"),
-        ({"skills": "/Workspace/skills/a"}, "'--skills' only applies to the agentic code converter"),
+        ({"genie_migrate": "false", "transpiler": "genie-migrate"}, "Conflicting values"),
+        ({"genie_migrate": "true", "source_dialect": "netezza"}, "'netezza' must be one of: bigquery, mssql, oracle"),
+        ({"genie_migrate": "true", "target_technology": "SCALA"}, "'--target-technology': 'SCALA' must be one of"),
+        ({"genie_migrate": "true", "skills": " , "}, "no skill folder given"),
+        ({"skills": "/Workspace/skills/a"}, "'--skills' only applies to Genie Migrate"),
     ],
 )
 def test_rejects_invalid_settings_before_converting(ctx, converter, input_source, tmp_path, kwargs, message) -> None:
@@ -170,7 +175,7 @@ def test_rejects_a_stored_target_technology_the_converter_doesnt_take(ctx, conve
         _transpile(
             ctx,
             converter,
-            agentic="true",
+            genie_migrate="true",
             source_dialect="snowflake",
             input_source=str(input_source),
             output_folder=str(tmp_path),
@@ -178,13 +183,13 @@ def test_rejects_a_stored_target_technology_the_converter_doesnt_take(ctx, conve
 
 
 def test_exits_non_zero_when_the_conversion_fails(ctx, converter, input_source, tmp_path, caplog) -> None:
-    converter.convert.side_effect = AgenticConversionError("The agentic code converter can't convert files here.")
+    converter.convert.side_effect = GenieMigrateError("Genie Migrate can't convert files here.")
 
     with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exited:
         _transpile(
             ctx,
             converter,
-            agentic="true",
+            genie_migrate="true",
             source_dialect="snowflake",
             target_technology="SPARKSQL",
             input_source=str(input_source),
@@ -198,13 +203,13 @@ def test_exits_non_zero_when_the_conversion_fails(ctx, converter, input_source, 
 def test_prints_the_summary_and_exits_non_zero_when_the_conversion_stops_early(
     ctx, converter, input_source, tmp_path, capsys
 ) -> None:
-    converter.convert.return_value = AgenticConversionResult(dict(SUMMARY), "Conversion run 1 was cancelled.")
+    converter.convert.return_value = GenieMigrateResult(dict(SUMMARY), "Conversion run 1 was cancelled.")
 
     with pytest.raises(SystemExit) as exited:
         _transpile(
             ctx,
             converter,
-            agentic="true",
+            genie_migrate="true",
             source_dialect="snowflake",
             target_technology="SPARKSQL",
             input_source=str(input_source),
@@ -222,7 +227,7 @@ def test_exits_non_zero_on_an_api_error_the_converter_lets_through(ctx, converte
         _transpile(
             ctx,
             converter,
-            agentic="true",
+            genie_migrate="true",
             source_dialect="snowflake",
             target_technology="SPARKSQL",
             input_source=str(input_source),

@@ -4,13 +4,13 @@ from pathlib import Path
 import pytest
 from databricks.sdk import WorkspaceClient
 
-from databricks.labs.lakebridge.transpiler.agentic.converter import AgenticConverter
-from databricks.labs.lakebridge.transpiler.agentic.sources import SourceFiles
+from databricks.labs.lakebridge.transpiler.genie_migrate.converter import GenieMigrateConverter
+from databricks.labs.lakebridge.transpiler.genie_migrate.sources import SourceFiles
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("LAKEBRIDGE_AGENTIC_E2E"),
-    reason="Converts real files with the agentic code converter, which takes minutes and compute: set "
-    "LAKEBRIDGE_AGENTIC_E2E=1 to run it against a workspace where the converter is available.",
+    not os.environ.get("LAKEBRIDGE_GENIE_MIGRATE_E2E"),
+    reason="Converts real files with Genie Migrate, which takes minutes and compute: set "
+    "LAKEBRIDGE_GENIE_MIGRATE_E2E=1 to run it against a workspace where Genie Migrate is available.",
 )
 
 
@@ -24,7 +24,7 @@ def test_converts_and_writes_each_result_flat(ws: WorkspaceClient, tmp_path: Pat
     user_name = ws.current_user.me().user_name
     assert user_name
 
-    result = AgenticConverter(ws).convert(
+    result = GenieMigrateConverter(ws).convert(
         sources=SourceFiles.collect(input_source),
         source_dialect="snowflake",
         target_technology=target,
@@ -35,11 +35,11 @@ def test_converts_and_writes_each_result_flat(ws: WorkspaceClient, tmp_path: Pat
     try:
         assert result.error is None
         assert result.summary["total_files_processed"] == 2
-        assert set(result.written.values()) == {
+        assert set(result.outputs.values()) == {
             output_folder / f"orders{extension}",
             output_folder / f"customers{extension}",
         }
-        for path in result.written.values():
+        for path in result.outputs.values():
             assert path.read_text().strip()
     finally:
         ws.genie_migrate.delete(result.project)
