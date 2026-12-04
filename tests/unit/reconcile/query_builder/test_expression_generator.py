@@ -24,6 +24,7 @@ from databricks.labs.lakebridge.reconcile.query_builder.expression_generator imp
     sort_array,
     to_char,
     trim,
+    tsql_sized_cast_type,
 )
 from databricks.labs.lakebridge.transpiler.sqlglot.dialect_utils import get_dialect
 
@@ -277,3 +278,31 @@ def test_build_between():
     )
     assert str(result) == "test_table.test_column BETWEEN 1 AND 2"
     assert isinstance(result, exp.Between)
+
+
+@pytest.mark.parametrize(
+    "declared, expected",
+    [
+        ("nvarchar", "NVARCHAR(4000)"),
+        ("NVARCHAR", "NVARCHAR(4000)"),
+        ("nchar", "NVARCHAR(4000)"),
+        ("ntext", "NVARCHAR(4000)"),
+        ("varchar", "VARCHAR(8000)"),
+        ("char", "VARCHAR(8000)"),
+        ("text", "VARCHAR(8000)"),
+        (" varchar ", "VARCHAR(8000)"),
+        ("nvarchar(50)", "nvarchar(50)"),
+        ("varchar(max)", "varchar(max)"),
+        ("bigint", "bigint"),
+        ("datetime2", "datetime2"),
+        ("decimal(10,2)", "decimal(10,2)"),
+    ],
+)
+def test_tsql_sized_cast_type(declared, expected):
+    assert tsql_sized_cast_type(declared) == expected
+
+
+def test_build_literal_with_sized_tsql_cast_keeps_long_value():
+    value = "x" * 45
+    literal = build_literal(this=value, alias="key_col", cast=tsql_sized_cast_type("nvarchar"), quoted=True)
+    assert literal.sql(dialect="tsql") == f"CAST('{value}' AS NVARCHAR(4000)) AS [key_col]"

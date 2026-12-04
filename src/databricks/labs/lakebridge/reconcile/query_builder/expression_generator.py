@@ -161,6 +161,29 @@ def build_literal(
     return exp.Alias(this=cast_expr, alias=exp.Identifier(this=alias, quoted=quoted)) if alias else cast_expr
 
 
+# SQL Server and Synapse give an unsized CHAR/VARCHAR/NCHAR/NVARCHAR in a CAST a length of 30, so a
+# longer value is silently truncated. These are the largest non-MAX lengths, which every Synapse table
+# type accepts (a clustered columnstore table does not support the MAX types).
+_TSQL_SIZED_STRING_TYPES = {
+    "char": "VARCHAR(8000)",
+    "varchar": "VARCHAR(8000)",
+    "text": "VARCHAR(8000)",
+    "nchar": "NVARCHAR(4000)",
+    "nvarchar": "NVARCHAR(4000)",
+    "ntext": "NVARCHAR(4000)",
+}
+
+
+def tsql_sized_cast_type(datatype: str) -> str:
+    """Give an unsized T-SQL string type an explicit length, so a CAST to it does not truncate.
+
+    ``INFORMATION_SCHEMA.COLUMNS.DATA_TYPE`` reports string types without their length (``nvarchar``),
+    and ``CAST(x AS NVARCHAR)`` in SQL Server and Synapse means ``NVARCHAR(30)``. Types that already
+    carry a length, and all non-string types, are returned unchanged.
+    """
+    return _TSQL_SIZED_STRING_TYPES.get(datatype.strip().lower(), datatype)
+
+
 def _build_cast_datatype(datatype: str, dialect: Dialect | None) -> exp.DataType:
     """Render a declared type in ``dialect``'s own nomenclature so the CAST is valid for that engine.
 
