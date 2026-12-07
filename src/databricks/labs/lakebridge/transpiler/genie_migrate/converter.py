@@ -21,6 +21,8 @@ from databricks.sdk.service.geniemigrate import (
     Project,
     ProjectConfig,
     ProjectFile,
+    SkillSelection,
+    SkillSelectionMode,
     SourceDialect,
     SourceFileRef,
     TargetFramework,
@@ -242,18 +244,18 @@ class GenieMigrateConverter:
 
     def _convert(self, project: str, names: list[str], skill_paths: list[str]) -> None:
         """Converts the files in runs of up to `FILES_PER_RUN`, one after another, each naming its files."""
+        # Without `--skills`, the conversion discovers skills itself; with it, it uses only those.
+        skills = SkillSelection(mode=SkillSelectionMode.EXPLICIT, paths=skill_paths) if skill_paths else None
         runs = math.ceil(len(names) / FILES_PER_RUN)
         for number, start in enumerate(range(0, len(names), FILES_PER_RUN), start=1):
             batch = names[start : start + FILES_PER_RUN]
-            operation = self._start_run(project, batch, skill_paths)
+            operation = self._start_run(project, batch, skills)
             run = self._wait(operation, number, runs)
             self._check_run(run, number)
 
-    def _start_run(self, project: str, names: list[str], skill_paths: list[str]) -> ConvertProjectFilesOperation:
+    def _start_run(self, project: str, names: list[str], skills: SkillSelection | None) -> ConvertProjectFilesOperation:
         try:
-            return self._ws.genie_migrate.convert_project_files(
-                parent=project, names=names, skill_paths=skill_paths or None
-            )
+            return self._ws.genie_migrate.convert_project_files(parent=project, names=names, skill_selection=skills)
         except (AlreadyExists, ResourceAlreadyExists) as err:
             # A project runs one conversion at a time, and the active one isn't this command's to follow.
             msg = f"A conversion run is already active in the project, so another can't start yet ({err})."
