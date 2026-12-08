@@ -30,6 +30,8 @@ from databricks.sdk.service.geniemigrate import (
     Project,
     ProjectConfig,
     ProjectFile,
+    SkillSelection,
+    SkillSelectionMode,
     SourceDialect,
     SourceFileRef,
     TargetFramework,
@@ -131,7 +133,10 @@ def fixture_ws() -> WorkspaceClient:
     workspace.genie_migrate.create.return_value = Project(
         name=PROJECT,
         display_name="ignored",
-        project_config=ProjectConfig(target_framework=TargetFramework.TARGET_FRAMEWORK_PYSPARK),
+        project_config=ProjectConfig(
+            source_dialect=SourceDialect.SOURCE_DIALECT_SNOWFLAKE,
+            target_framework=TargetFramework.TARGET_FRAMEWORK_PYSPARK,
+        ),
     )
     workspace.genie_migrate.add_files.side_effect = _added_files
     workspace.genie_migrate.list_files.return_value = []
@@ -213,8 +218,9 @@ def test_converts_the_sources_and_writes_each_notebook_flat(ws, sources, tmp_pat
         ],
     )
     names = [f"{PROJECT}/files/customers.sql", f"{PROJECT}/files/nested/orders.sql"]
+    skills = SkillSelection(mode=SkillSelectionMode.EXPLICIT, paths=["/Workspace/skills/style"])
     assert ws.genie_migrate.convert_project_files.call_args_list == [
-        call(parent=PROJECT, names=names, skill_paths=["/Workspace/skills/style"])
+        call(parent=PROJECT, names=names, skill_selection=skills)
     ]
     ws.workspace.download.assert_called_once_with(f"{RUN}/converted", format=ExportFormat.AUTO)
     assert URL in caplog.text
@@ -250,8 +256,11 @@ def test_starts_runs_one_after_another_each_naming_its_files(
         result = _convert(_converter(ws), sources, tmp_path)
 
     assert result.error is None
-    started = [c.kwargs["names"] for c in ws.genie_migrate.convert_project_files.call_args_list]
+    calls = ws.genie_migrate.convert_project_files.call_args_list
+    started = [c.kwargs["names"] for c in calls]
     assert started == [[f"{PROJECT}/files/customers.sql"], [f"{PROJECT}/files/nested/orders.sql"]]
+    # Without `--skills`, the conversion discovers skills itself.
+    assert [c.kwargs["skill_selection"] for c in calls] == [None, None]
     assert "Conversion run 2 of 2 ended COMPLETED" in caplog.text
 
 
