@@ -13,10 +13,19 @@ from databricks.labs.lakebridge.reconcile.query_builder.expression_generator imp
     build_column,
     build_join_clause,
     build_literal,
+    tsql_sized_cast_type,
 )
 from databricks.labs.lakebridge.transpiler.sqlglot.dialect_utils import get_dialect, get_key_from_dialect
 
 logger = logging.getLogger(__name__)
+
+
+def _cast_type(engine_key: str, declared_type: str | None) -> str | None:
+    """The type to CAST a sample literal back to. SQL Server and Synapse need an explicit string length:
+    their unsized ``NVARCHAR`` is ``NVARCHAR(30)``, which would truncate longer keys (issue #2652)."""
+    if declared_type is not None and engine_key == "tsql":
+        return tsql_sized_cast_type(declared_type)
+    return declared_type
 
 
 def _one_row_table(engine: Dialect) -> exp.Expression | None:
@@ -134,8 +143,10 @@ class SamplingQueryBuilder(QueryBuilder):
         column_types_dict = {str(f.name).lower(): f.dataType for f in df.schema.fields}
         # Redshift external/Spectrum tables report Spark/Glue type names (e.g. "string") that
         # Redshift cannot CAST to verbatim; render the literal's cast type in the source dialect
-        # so it is valid. Other engines already report in-dialect types, so leave them untouched.
-        cast_dialect = self.engine if get_key_from_dialect(self.engine) == "redshift" else None
+        # so it is valid. SQL Server/Synapse string types get an explicit length (see ``_cast_type``);
+        # other engines already report usable in-dialect types, so leave them untouched.
+        engine_key = get_key_from_dialect(self.engine)
+        cast_dialect = self.engine if engine_key == "redshift" else None
         quoted = self._is_add_quotes
         one_row_table = _one_row_table(self.engine)
         union_res: list[exp.Select] = []
@@ -149,7 +160,7 @@ class SamplingQueryBuilder(QueryBuilder):
                             this=str(value),
                             alias=alias,
                             is_string=_get_is_string(column_types_dict, col),
-                            cast=cast_types.get(DialectUtils.ansi_normalize_identifier(col)),
+                            cast=_cast_type(engine_key, cast_types.get(DialectUtils.ansi_normalize_identifier(col))),
                             cast_dialect=cast_dialect,
                             quoted=quoted,
                         )
