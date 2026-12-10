@@ -5,12 +5,13 @@ writes the result as a table typed by ``<step>_ddl.sql`` (the SQL produces the c
 one JSON status line last, for ``pipeline.py``.
 
 The Impala steps are streamed one body at a time, so their SQL must work on one document. The direct Impala steps wrap
-each body as ``{"coordinator": <base URL>, "body": ...}`` so rows name their daemon.
+each body as ``{"coordinator": <base URL>, "body": ...}`` so rows name their daemon. A daemon that cannot be read is
+skipped and reported, so the others' rows are kept; the step fails only when none can be read.
 """
 
 import json
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -38,6 +39,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.hadoop_config impor
     load_hadoop_config,
 )
 from databricks.labs.lakebridge.resources.assessments.hadoop.rest_client import (
+    HadoopApiError,
     RestClient,
     find_active_resource_manager,
 )
@@ -57,6 +59,8 @@ Endpoint = Literal[
 ]
 # The Impala web UIs read directly (hadoop.impala), not through Cloudera Manager.
 IMPALA_DIRECT_ENDPOINTS: tuple[str, ...] = ("impala_daemons", "impala_catalogd", "impala_statestored")
+# Direct Impala steps that read only the first daemon that answers: every daemon reports the same cluster membership.
+FIRST_DAEMON_STEPS: frozenset[str] = frozenset({"impala_backends"})
 Fetch = Callable[[RestClient, HadoopConfig, ExtractRun], Iterable[str]]
 
 # Every masked response body a step read, as the original profiler saved it, so nothing it kept is lost. Each step
@@ -207,20 +211,18 @@ def _extract(
         clients = _impala_clients(endpoint, config.impala)
         if isinstance(clients, str):
             return clients, False
-        # Wrapped with the daemon's URL, then masked as a whole so the rules also reach that URL.
-        bodies = (
-            config.mask(coordinator_envelope(client.base_url, body))
-            for client in clients
-            for body in fetch(client, config, run)
-        )
+        failures: list[HadoopApiError] = []
         row_count = write_table(
             step=step,
             sql_dir=sql_dir,
             db_path=db_path,
-            bodies=bodies,
+            bodies=_impala_bodies(step, clients, fetch, config, run, failures),
             params={"distribution": config.distribution},
             streaming=True,
         )
+        if failures:
+            skipped = "; ".join(str(e) for e in failures)
+            return f"{step} extracted {row_count} rows (skipped {len(failures)} unreadable daemon(s): {skipped})", True
         return f"{step} extracted {row_count} rows", True
     if endpoint == "yarn":
         if config.yarn is None:
@@ -274,6 +276,38 @@ def _impala_clients(endpoint: str, impala: ImpalaConfig | None) -> list[RestClie
     if url is None:
         return f"skipped: not configured (hadoop.impala.{key} is absent)"
     return [impala.endpoint.client(url)]
+
+
+def _impala_bodies(
+    step: str,
+    clients: list[RestClient],
+    fetch: Fetch,
+    config: HadoopConfig,
+    run: ExtractRun,
+    failures: list[HadoopApiError],
+) -> Iterator[str]:
+    """Each daemon's bodies, wrapped with its URL and masked.
+
+    Each daemon is read on its own: one that cannot be read is logged and added to ``failures``, and the others are still
+    read, since each coordinator knows only the queries it ran and keeps only the recent ones. When none can be read, the
+    error is raised here, inside the step's transaction, so the previous table is kept.
+    """
+    for client in clients:
+        try:
+            bodies = list(fetch(client, config, run))
+        except HadoopApiError as e:
+            logger.warning(f"{step}: skipping the Impala daemon at {client.base_url}: {e}")
+            failures.append(e)
+            continue
+        for body in bodies:
+            # Wrapped with the daemon's URL, then masked as a whole so the rules also reach that URL.
+            yield config.mask(coordinator_envelope(client.base_url, body))
+        if step in FIRST_DAEMON_STEPS:
+            return
+    if len(failures) == len(clients):
+        if len(failures) == 1:
+            raise failures[0]
+        raise HadoopApiError("No Impala daemon could be read: " + "; ".join(str(e) for e in failures))
 
 
 def coordinator_envelope(base_url: str, body: str) -> str:

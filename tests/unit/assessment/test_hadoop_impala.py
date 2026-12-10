@@ -529,7 +529,7 @@ def test_pipeline_unions_every_listed_daemon_over_http(impala_server: str, tmp_p
         tables = _rows(conn, "SELECT COUNT(*) FROM impala_catalog")
         subscribers = _rows(conn, "SELECT COUNT(*) FROM impala_statestore")
     assert queries == [(49, 2)]
-    assert backends == [(2,)]
+    assert backends == [(1,)]  # every daemon lists the same members, so only the first that answers is read
     assert flags == [(32,)]
     assert tables == [(2,)]
     assert subscribers == [(2,)]
@@ -572,13 +572,70 @@ def test_pipeline_masks_the_coordinator_url_too(impala_server: str, tmp_path: Pa
     assert urls and all("masked-coordinator" in url and "127.0.0.1" not in url for url in urls)
 
 
-def test_pipeline_reports_an_unreachable_daemon_as_a_step_error(impala_server: str, tmp_path: Path) -> None:
-    creds = _creds(
-        tmp_path, {"distribution": "oth", "impala": {"urls": [f"{impala_server}/a", f"{impala_server}/broken/x"]}}
+def _daemons_creds(tmp_path: Path, impala_server: str, *daemons: str) -> Path:
+    return _creds(tmp_path, {"distribution": "oth", "impala": {"urls": [f"{impala_server}/{d}" for d in daemons]}})
+
+
+def test_an_unreachable_daemon_is_skipped_and_the_others_rows_are_kept(impala_server: str, tmp_path: Path) -> None:
+    creds = _daemons_creds(tmp_path, impala_server, "a", "broken/x", "b")
+    db_path = tmp_path / "extract.db"
+
+    message = _run("impala_queries", "impala_daemons", endpoints.impala_queries, creds, db_path)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        per_daemon = _rows(
+            conn, "SELECT coordinator_url, COUNT(*) FROM impala_queries GROUP BY ALL ORDER BY coordinator_url"
+        )
+    assert per_daemon == [(f"{impala_server}/a", 20), (f"{impala_server}/b", 29)]
+    assert message.startswith("impala_queries extracted 49 rows (skipped 1 unreadable daemon(s): ")
+    assert f"{impala_server}/broken/x returned HTTP 500" in message
+
+
+def test_the_step_fails_and_keeps_the_previous_table_when_no_daemon_answers(impala_server: str, tmp_path: Path) -> None:
+    db_path = tmp_path / "extract.db"
+    _run(
+        "impala_queries",
+        "impala_daemons",
+        endpoints.impala_queries,
+        _daemons_creds(tmp_path, impala_server, "a"),
+        db_path,
     )
+    creds = _daemons_creds(tmp_path, impala_server, "broken/x", "broken/y")
+
+    with pytest.raises(HadoopApiError, match=r"No Impala daemon could be read: .*broken/x.*; .*broken/y"):
+        _run("impala_queries", "impala_daemons", endpoints.impala_queries, creds, db_path)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        assert _rows(conn, "SELECT COUNT(*) FROM impala_queries") == [(20,)]
+
+
+def test_one_unreachable_server_fails_with_its_own_error(impala_server: str, tmp_path: Path) -> None:
+    creds = _daemons_creds(tmp_path, impala_server, "broken/x")
 
     with pytest.raises(RuntimeError, match="returned HTTP 500"):
         _run_script("impala_queries", tmp_path / "extract.db", creds)
+
+
+def test_backends_fall_back_to_the_next_daemon(impala_server: str, tmp_path: Path) -> None:
+    creds = _daemons_creds(tmp_path, impala_server, "broken/x", "b", "a")
+    db_path = tmp_path / "extract.db"
+
+    message = _run("impala_backends", "impala_daemons", endpoints.impala_backends, creds, db_path)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        assert _rows(conn, "SELECT DISTINCT coordinator_url FROM impala_backends") == [(f"{impala_server}/b",)]
+    assert "skipped 1 unreadable daemon(s)" in message
+
+
+def test_daemon_config_keeps_the_daemons_that_answer(impala_server: str, tmp_path: Path) -> None:
+    creds = _daemons_creds(tmp_path, impala_server, "a", "broken/x", "b")
+    db_path = tmp_path / "extract.db"
+
+    _run("impala_daemon_config", "impala_daemons", endpoints.impala_daemon_config, creds, db_path)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        daemons = _rows(conn, "SELECT DISTINCT coordinator_url FROM impala_daemon_config ORDER BY 1")
+    assert daemons == [(f"{impala_server}/a",), (f"{impala_server}/b",)]
 
 
 def test_impala_fetch_reports_a_daemon_error_as_an_api_error() -> None:

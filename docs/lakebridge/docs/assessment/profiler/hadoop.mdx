@@ -160,7 +160,7 @@ Each service block also accepts `auth`, `username`, `password` and `verify_ssl` 
 On a cluster that Cloudera Manager manages, use the Cloudera Manager Impala queries: Cloudera Manager stores the query
 history for the days you choose. Reading the Impala daemons directly works without Cloudera Manager, but each daemon
 keeps only its most recent queries (200 by default). List every coordinator, because each one only knows the queries it
-ran.
+ran. A coordinator that cannot be reached is skipped and named in the step's status; the others are still read.
 </Admonition>
 
 ## Kerberos (optional)
