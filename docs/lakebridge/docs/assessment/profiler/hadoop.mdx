@@ -188,6 +188,8 @@ Give the profiler a ticket in one of two ways:
 
 Use the host name that the service is registered under in Kerberos, not an IP address or an alias. Otherwise the
 service answers HTTP 401. Kerberos is set per block, so YARN can use Kerberos while the Spark History Server uses `none`.
+Redirects, for example from a standby ResourceManager or from HTTP to HTTPS, are followed, and the profiler
+authenticates again with the host it is sent to.
 
 ## Run the profiler
 
@@ -231,8 +233,8 @@ The profiler keeps track of this in `hadoop_extract_tracker.json` in the output 
 **Overlapping runs are safe.** If two runs use the same output folder at the same time, for example a scheduled run and
 a manual one, they take turns updating the tracker, using a lock file next to it
 (`hadoop_extract_tracker.json.lock`). Leave that file in place. Each run still writes its own complete DuckDB file. When
-runs overlap during the initial run, the initial run may not be marked complete, and the next run does it again. The
-last step's message says why.
+two initial runs overlap, the one that started later records the initial run, and the earlier one's last step says
+that another run took over.
 
 ## Schedule the profiler
 
