@@ -9,6 +9,11 @@ As the original profiler, requests run through ``curl --negotiate -u :`` with th
 
 Subprocesses get argument lists, never shell strings. curl exits 0 on HTTP 401, so the status comes from ``-w`` and the
 body from an ``-o`` file.
+
+Redirects are followed, as the ``requests`` path does. ``--location-trusted`` lets curl negotiate again with a host the
+redirect names (a standby ResourceManager pointing to the active one, HTTP to HTTPS, a gateway); without it curl drops
+the authentication on a host or port change and loops on HTTP 401. No password is involved: the empty ``-u :`` is all
+curl has, and SPNEGO gets a ticket for that host's own service, without delegating the profiler's ticket.
 """
 
 import functools
@@ -41,6 +46,8 @@ SPNEGO_FEATURES = ("SPNEGO", "GSS-API", "Kerberos")
 # curl exit codes: 6 unresolved host and 7 no connection (both retried), 28 timed out.
 CURL_EXIT_UNREACHABLE = (6, 7)
 CURL_EXIT_TIMEOUT = 28
+CURL_EXIT_TOO_MANY_REDIRECTS = 47
+MAX_REDIRECTS = 5
 KLIST_PRINCIPAL = re.compile(r"^\s*(?:Default principal|Principal):\s*(\S+)", re.MULTILINE)
 NO_TICKET_MESSAGE = (
     "No valid Kerberos ticket{for_principal} (none in the ticket cache, or it expired). Run kinit for it, or set keytab "
@@ -165,6 +172,10 @@ def curl_argv(curl: str, url: str, *, verify: bool | str, body_path: str) -> lis
     argv = [
         curl,
         "-sS",
+        "-L",
+        "--location-trusted",
+        "--max-redirs",
+        str(MAX_REDIRECTS),
         "--negotiate",
         "-u",
         ":",
@@ -200,6 +211,8 @@ def curl_get(url: str, *, verify: bool | str, env: Mapping[str, str]) -> CurlRes
             raise CurlFailure("timeout", "the request timed out") from e
         if result.returncode == CURL_EXIT_TIMEOUT:
             raise CurlFailure("timeout", "the request timed out")
+        if result.returncode == CURL_EXIT_TOO_MANY_REDIRECTS:
+            raise CurlFailure("failed", f"more than {MAX_REDIRECTS} redirects; set the URL the redirects end at")
         if result.returncode in CURL_EXIT_UNREACHABLE:
             raise CurlFailure("unreachable", f"curl exit {result.returncode}")
         if result.returncode != 0:

@@ -107,6 +107,10 @@ def test_curl_runs_with_negotiate_and_an_empty_user_and_no_shell(transport: Fake
     (argv,) = transport.curl_requests()
     assert argv[1:] == [
         "-sS",
+        "-L",
+        "--location-trusted",
+        "--max-redirs",
+        "5",
         "--negotiate",
         "-u",
         ":",
@@ -130,6 +134,10 @@ def test_tls_flags_follow_verify_ssl() -> None:
     assert curl_argv("curl", "https://rm", verify=True, body_path="/tmp/b") == [
         "curl",
         "-sS",
+        "-L",
+        "--location-trusted",
+        "--max-redirs",
+        "5",
         "--negotiate",
         "-u",
         ":",
@@ -232,6 +240,26 @@ def test_other_curl_failures_are_reported_with_their_exit_code_and_not_retried(t
     transport.curl_outcomes = [(35, "000", "")]
 
     with pytest.raises(HadoopApiError, match="curl exit 35"):
+        _client(sleep=MagicMock()).get_text(_INFO_PATH)
+    assert len(transport.curl_requests()) == 1
+
+
+def test_redirects_are_followed_with_spnego_on_each_host(transport: FakeSystem) -> None:
+    transport.curl_outcomes = [(0, "200", "{}")]
+
+    _client().get_text(_INFO_PATH)
+
+    (argv,) = transport.curl_requests()
+    # Without --location-trusted curl drops the authentication on a host or port change (a standby RM pointing to the
+    # active one, HTTP to HTTPS) and loops on HTTP 401; the empty "-u :" carries no password to send.
+    assert argv[1:6] == ["-sS", "-L", "--location-trusted", "--max-redirs", "5"]
+    assert argv[argv.index("-u") + 1] == ":"
+
+
+def test_too_many_redirects_are_reported_and_not_retried(transport: FakeSystem) -> None:
+    transport.curl_outcomes = [(47, "401", "")]
+
+    with pytest.raises(HadoopApiError, match="more than 5 redirects; set the URL the redirects end at"):
         _client(sleep=MagicMock()).get_text(_INFO_PATH)
     assert len(transport.curl_requests()) == 1
 
