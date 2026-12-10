@@ -110,15 +110,30 @@ def _page_through(fetch_page: PageFetch) -> list[dict[str, Any]]:
     return collected
 
 
+def _split_values(values: Any) -> list[str]:
+    """v1 resource values as a list: v1 sends one comma-separated string (``"db_a,db_b"``), v2 a list."""
+    if isinstance(values, str):
+        return [value.strip() for value in values.split(",") if value.strip()]
+    return [str(value) for value in values or []]
+
+
 def _policy_as_v2(policy: dict[str, Any]) -> dict[str, Any]:
-    """A v1 policy in the v2 shape. v1 lists resources by kind or name; ``permMapList`` ``admin`` is delegate admin."""
+    """A v1 policy in the v2 shape. v1 lists resources by kind or name; ``permMapList`` ``admin`` is delegate admin.
+
+    Each v1 resource is one comma-separated string, ``resourceName`` included: HDFS lists its paths, and Hive one
+    ``/db/table/column`` path per combination of the listed databases, tables and columns.
+    """
     resources: dict[str, Any] = {}
-    if policy.get("resourceName"):
-        resources["resourceName"] = {"values": [policy["resourceName"]]}
-    for kind, key in (("database", "databases"), ("table", "tables"), ("column", "columns"), ("udf", "udfs")):
-        values = policy.get(key)
+    for kind, key in (
+        ("resourceName", "resourceName"),
+        ("database", "databases"),
+        ("table", "tables"),
+        ("column", "columns"),
+        ("udf", "udfs"),
+    ):
+        values = _split_values(policy.get(key))
         if values:
-            resources[kind] = {"values": list(values)}
+            resources[kind] = {"values": values}
 
     items = []
     for grant in policy.get("permMapList") or []:

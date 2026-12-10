@@ -314,6 +314,54 @@ def test_policies_fall_back_to_v1_and_translate_permission_maps(
     assert "v2" in caplog.text
 
 
+def test_v1_policy_resources_are_split_on_commas() -> None:
+    client, _ = _client(_ranger_v1_only)
+    resources = {policy["id"]: policy["resources"] for policy in ranger.list_policies(client)}
+
+    def values(policy_id: int) -> dict[str, list[str]]:
+        return {kind: resource["values"] for kind, resource in resources[policy_id].items()}
+
+    assert values(16) == {"resourceName": ["/data/staging", "/data/warehouse"]}
+    assert values(20) == {"resourceName": ["/hr_db/payroll/"], "database": ["hr_db"], "table": ["payroll"]}
+    assert values(21) == {
+        "resourceName": ["/sales/customers/email"],
+        "database": ["sales"],
+        "table": ["customers"],
+        "column": ["email"],
+    }
+    assert values(6) == {"resourceName": ["/*/*/*"], "database": ["*"], "table": ["*"], "column": ["*"]}
+
+
+def test_v1_multi_value_hive_policy_is_split_into_each_value() -> None:
+    # The shape Ranger 2.9.0's v1 API returns for a Hive policy on two databases, tables and columns.
+    policy = {
+        "id": 25,
+        "policyName": "multi-db",
+        "repositoryType": "hive",
+        "resourceName": "/db_a/t1/c1, /db_b/t1/c1,/db_a/t2/c1,,/db_b/t2/c1",
+        "databases": "db_a,db_b",
+        "tables": "t1,t2",
+        "columns": "c1,c2",
+        "permMapList": [],
+    }
+
+    def v1_only(path: str, _params: dict) -> str:
+        if path.startswith("/service/public/v2/"):
+            raise _not_found(path)
+        return json.dumps({"vXPolicies": [policy], "totalCount": 1})
+
+    client, _ = _client(v1_only)
+    [translated] = ranger.list_policies(client)
+    resources = {kind: resource["values"] for kind, resource in translated["resources"].items()}
+
+    assert resources == {
+        "resourceName": ["/db_a/t1/c1", "/db_b/t1/c1", "/db_a/t2/c1", "/db_b/t2/c1"],
+        "database": ["db_a", "db_b"],
+        "table": ["t1", "t2"],
+        "column": ["c1", "c2"],
+    }
+
+
 def test_other_policy_errors_are_not_treated_as_a_missing_v2_api() -> None:
     def server_error(path: str, params: dict) -> str:
         raise HadoopHttpError(f"GET {path} returned HTTP 500", status_code=500, body="")
