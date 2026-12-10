@@ -20,6 +20,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.extract_runs import
     LOCK_FILE_NAME,
     RECORD_STEP,
     SKIPPED_INCREMENTAL,
+    STARTED_RUNS_KEPT,
     STEP_KINDS,
     TRACKER_FILE_NAME,
     ExtractRun,
@@ -137,6 +138,7 @@ def test_first_run_with_no_tracker_is_initial_and_creates_the_tracker(tmp_path: 
         "completed_inventory_steps": [],
         "initial_completed": False,
         "initial_run_db": "profiler_extract_a.db",
+        "started_runs": ["profiler_extract_a.db"],
         "yarn_cluster_info_run_db": None,
     }
 
@@ -391,15 +393,59 @@ def test_the_final_step_of_an_initial_run_whose_tracker_was_taken_over_names_the
     assert (tmp_path / TRACKER_FILE_NAME).read_text(encoding="utf-8") == before
 
 
-def test_the_final_step_of_a_run_that_took_its_tracker_back_does_not_record_it(tmp_path: Path) -> None:
-    _yarn_ok(tmp_path, "run_a.db")
-    resolve_run(_db(tmp_path, "run_b.db"))
-    resolve_run(_db(tmp_path, "run_a.db"))  # run A's next step takes the tracker back, afresh
+def test_overlapping_initial_runs_do_not_reset_each_other_and_the_later_one_completes(tmp_path: Path) -> None:
+    """Run A starts, run B starts while A is still going, and their steps then interleave until both finish."""
+    run_a = resolve_run(_db(tmp_path, "run_a.db"))
+    run_b = resolve_run(_db(tmp_path, "run_b.db"))  # B's first step starts the extract again
+    record_initial_gate(_db(tmp_path, "run_b.db"), run_b)
+    record_inventory_step(_db(tmp_path, "run_b.db"), run_b, "ambari_hosts")
 
-    message = finish_run(_db(tmp_path, "run_a.db"))
+    run_a = resolve_run(_db(tmp_path, "run_a.db"))  # A's next step does not take it back
+    record_initial_gate(_db(tmp_path, "run_a.db"), run_a)
+    record_inventory_step(_db(tmp_path, "run_a.db"), run_a, "ambari_services")
 
-    assert message.startswith("initial extract not recorded: yarn_cluster_info did not succeed in this run, or another")
-    assert _tracker(tmp_path)["initial_completed"] is False
+    assert run_a.initial is True  # A still extracts everything, into its own file
+    tracker = _tracker(tmp_path)
+    assert tracker["initial_run_db"] == "run_b.db"
+    assert tracker["yarn_cluster_info_run_db"] == "run_b.db"
+    assert tracker["completed_inventory_steps"] == ["ambari_hosts"]
+    assert finish_run(_db(tmp_path, "run_a.db")) == (
+        "initial extract not recorded: another run (run_b.db) took over the extract tracker"
+    )
+    assert finish_run(_db(tmp_path, "run_b.db")) == "initial extract recorded"
+    assert resolve_run(_db(tmp_path, "run_c.db")).initial is False
+
+
+def test_the_run_after_a_crashed_initial_run_starts_the_extract_again(tmp_path: Path) -> None:
+    run_a = resolve_run(_db(tmp_path, "run_a.db"))
+    record_initial_gate(_db(tmp_path, "run_a.db"), run_a)  # then run A crashes before its final step
+
+    run_b = resolve_run(_db(tmp_path, "run_b.db"))
+
+    assert run_b.initial is True
+    assert _tracker(tmp_path)["initial_run_db"] == "run_b.db"
+    assert _tracker(tmp_path)["yarn_cluster_info_run_db"] is None
+    assert _tracker(tmp_path)["started_runs"] == ["run_a.db", "run_b.db"]
+
+
+def test_a_tracker_from_before_started_runs_keeps_its_owner(tmp_path: Path) -> None:
+    (tmp_path / TRACKER_FILE_NAME).write_text(
+        json.dumps({"initial_run_db": "run_a.db", "initial_completed": False, "completed_inventory_steps": []}),
+        encoding="utf-8",
+    )
+
+    assert resolve_run(_db(tmp_path, "run_a.db")).tracker_owner == "run_a.db"
+    assert _tracker(tmp_path)["initial_run_db"] == "run_a.db"
+    resolve_run(_db(tmp_path, "run_b.db"))  # a new run still starts the unfinished extract again
+    assert _tracker(tmp_path)["started_runs"] == ["run_a.db", "run_b.db"]
+
+
+def test_only_the_latest_started_runs_are_kept(tmp_path: Path) -> None:
+    for i in range(STARTED_RUNS_KEPT + 5):
+        resolve_run(_db(tmp_path, f"run_{i:02d}.db"))
+
+    started = _tracker(tmp_path)["started_runs"]
+    assert started == [f"run_{i:02d}.db" for i in range(5, STARTED_RUNS_KEPT + 5)]
 
 
 def test_the_final_step_writes_no_table_and_needs_no_database(tmp_path: Path) -> None:

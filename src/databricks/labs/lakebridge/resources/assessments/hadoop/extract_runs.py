@@ -9,10 +9,15 @@ no inventory already collected. The tracker is ``hadoop_extract_tracker.json`` n
 * ``yarn_cluster_info_run_db``: the run whose ``yarn_cluster_info`` last succeeded.
 * ``completed_inventory_steps``: inventory steps (``STEP_KINDS``) done in the initial extract; incremental runs skip
   them, and the rest run again, which finishes a partly failed initial extract.
+* ``started_runs``: the runs that started an initial extract in this tracker (the last ``STARTED_RUNS_KEPT``).
 
-A run that finds another run's unfinished initial extract starts it again. Deleting the tracker forces a new one.
-A run records into the tracker only while it is the one it resolved (same ``initial_run_db``, same completion), so
-overlapping runs in one folder cannot credit a step to a DuckDB file that does not hold its data. Each read and update
+A run that finds another run's unfinished initial extract starts it again, but only once: at its first step, before it
+has started one. A run whose extract another run has since started again does not take it back; it extracts into its
+own DuckDB file and records nothing, so two overlapping initial runs cannot keep resetting each other and the later one
+completes the extract. A run that crashed is replaced by the next run, which has not started one yet. Deleting the
+tracker forces a new one. A run records into the tracker only while it is the one it resolved (same
+``initial_run_db``, same completion), so overlapping runs in one folder cannot credit a step to a DuckDB file that does
+not hold its data. Each read and update
 of the tracker holds an operating-system lock on ``hadoop_extract_tracker.json.lock``, so a scheduled run and a manual
 one cannot interleave them; the system releases the lock when a process ends, so a crashed run leaves no lock behind.
 The lock file is kept: removing it while another run holds it would let a third run lock a new file.
@@ -43,6 +48,8 @@ LOCK_FILE_NAME = f"{TRACKER_FILE_NAME}.lock"
 # A run holds the lock only to read and update the tracker, so a long wait means a stuck process.
 LOCK_TIMEOUT_SECONDS = 60.0
 _LOCK_RETRY_SECONDS = 0.05
+# Run file names are unique (the run's start time), and only overlapping runs need to be told apart.
+STARTED_RUNS_KEPT = 20
 SKIPPED_INCREMENTAL = "skipped: incremental run (initial extract already collected)"
 # Its success completes the initial extract (the original's active-RM check).
 INITIAL_GATE_STEP = "yarn_cluster_info"
@@ -113,17 +120,32 @@ class ExtractRun:
 
 
 def resolve_run(db_path: str | Path) -> ExtractRun:
-    """This run's kind. A run that finds an unfinished initial extract starts it again, as the original does."""
+    """This run's kind. A run that finds an unfinished initial extract starts it again, as the original does, once."""
     path = Path(db_path)
     run_db = path.name
     tracker_path = path.parent / TRACKER_FILE_NAME
     with _tracker_lock(tracker_path):
         tracker = _read_tracker(tracker_path)
-        if tracker is None or (not tracker["initial_completed"] and tracker["initial_run_db"] != run_db):
+        if tracker is None:
             tracker = _fresh_tracker(run_db)
+            _write_tracker(tracker_path, tracker)
+        elif (
+            not tracker["initial_completed"]
+            and tracker["initial_run_db"] != run_db
+            and run_db not in tracker["started_runs"]
+        ):
+            tracker = _fresh_tracker(run_db, started_before=tracker["started_runs"])
             _write_tracker(tracker_path, tracker)
     owner = tracker["initial_run_db"]
     if not tracker["initial_completed"]:
+        if owner != run_db:
+            # Another run started the extract again after this one did: extract, but record nothing (the owner never
+            # matches this run's own name).
+            logger.warning(
+                f"Run {run_db} does not record its initial extract: a later run ({owner}) started it again; "
+                f"this run's data stays in {run_db}"
+            )
+            return ExtractRun(run_db=run_db, initial=True, tracker_owner=run_db)
         return ExtractRun(run_db=run_db, initial=True, tracker_owner=owner)
     completed = frozenset(tracker["completed_inventory_steps"])
     return ExtractRun(run_db=run_db, initial=False, completed=completed, tracker_owner=owner)
@@ -177,12 +199,13 @@ def finish_run(db_path: str | Path) -> str:
         return "initial extract recorded"
 
 
-def _fresh_tracker(run_db: str) -> dict[str, Any]:
+def _fresh_tracker(run_db: str, started_before: list[str] | None = None) -> dict[str, Any]:
     return {
         "initial_run_db": run_db,
         "initial_completed": False,
         "yarn_cluster_info_run_db": None,
         "completed_inventory_steps": [],
+        "started_runs": [*(started_before or []), run_db][-STARTED_RUNS_KEPT:],
     }
 
 
@@ -268,9 +291,13 @@ def _read_tracker(tracker_path: Path) -> dict[str, Any] | None:
         gate = tracker.get("yarn_cluster_info_run_db")
         if gate is not None and not isinstance(gate, str):
             raise ValueError("yarn_cluster_info_run_db must be a file name or null")
+        started = tracker.get("started_runs", [tracker["initial_run_db"]])  # absent in trackers from before it existed
+        if not isinstance(started, list) or not all(isinstance(run, str) for run in started):
+            raise ValueError("started_runs must be a list of file names")
         tracker = {**_fresh_tracker(tracker["initial_run_db"]), **tracker}
         tracker["completed_inventory_steps"] = steps
         tracker["initial_completed"] = completed
+        tracker["started_runs"] = started
     except ValueError as e:
         raise RuntimeError(
             f"{tracker_path} is not a valid Hadoop extract tracker ({e}); delete it to force an initial extract"
