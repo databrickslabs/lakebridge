@@ -66,6 +66,9 @@ RAW_RESPONSES_DDL = (
     f"CREATE TABLE IF NOT EXISTS {RAW_RESPONSES_TABLE} "
     "(step VARCHAR, sequence INTEGER, extracted_at TIMESTAMP, body JSON)"
 )
+# Endpoints whose fetch applies the masking rules to each raw response itself, because it parses the responses before
+# returning them (Ranger pages are paged through and v1 is translated to v2).
+SELF_MASKED_ENDPOINTS: frozenset[str] = frozenset({"ranger"})
 # Steps that read the same response as an earlier step: they reuse its stored bodies from this run's extract instead
 # of asking the service again, and fetch only when it stored none (it failed, or an incremental run skipped it).
 SHARED_RESPONSE_STEPS: dict[str, str] = {
@@ -243,13 +246,15 @@ def _extract(
             return "skipped: not configured (hadoop.cloudera_manager.extract_impala_queries is false)", False
         client = cm.endpoint.client(cm.endpoint.urls[0])
 
-    # Masked before parsing, as the original's SEARCH_REPLACE pipe.
-    bodies = (config.mask(body) for body in fetch(client, config, run))
+    # Masked before parsing, as the original's SEARCH_REPLACE pipe. The Ranger steps mask each page themselves, before
+    # they parse and translate it, so their bodies are not masked twice.
+    fetched = fetch(client, config, run)
+    masked = fetched if endpoint in SELF_MASKED_ENDPOINTS else (config.mask(body) for body in fetched)
     row_count = write_table(
         step=step,
         sql_dir=sql_dir,
         db_path=db_path,
-        bodies=bodies,
+        bodies=masked,
         params={"distribution": config.distribution},
         streaming=endpoint == "impala",
     )

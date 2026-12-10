@@ -277,13 +277,19 @@ def _iso_millis(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{moment.microsecond // 1000:03d}Z"
 
 
-def ranger_services(client: RestClient, _config: HadoopConfig, _run: ExtractRun) -> list[str]:
-    return [json.dumps(list_services(client))]
+def ranger_services(client: RestClient, config: HadoopConfig, _run: ExtractRun) -> list[str]:
+    """Every service. Each page is masked as Ranger sent it (see ``ranger``), so the step is not masked again."""
+    return [_compact_json(list_services(client, mask=config.mask))]
 
 
-def ranger_policies(client: RestClient, _config: HadoopConfig, _run: ExtractRun) -> list[str]:
-    """Every policy; read by both the policies and the policy items steps."""
-    return [json.dumps(list_policies(client))]
+def ranger_policies(client: RestClient, config: HadoopConfig, _run: ExtractRun) -> list[str]:
+    """Every policy; read by both the policies and the policy items steps. Masked page by page, as the services."""
+    return [_compact_json(list_policies(client, mask=config.mask))]
+
+
+def _compact_json(value: object) -> str:
+    """JSON as Ranger writes it: no spaces after separators, non-ASCII text as is."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def _ambari_cluster(client: RestClient, config: HadoopConfig) -> str:

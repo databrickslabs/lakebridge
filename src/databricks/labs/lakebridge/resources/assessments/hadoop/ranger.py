@@ -5,6 +5,9 @@ policies, despite its ``totalCount``. So the v2 API is read, and v1 only when v2
 
 v1 bodies (``vXRepositories``/``vXPolicies``) are translated to the v2 array shape, so the SQL reads one shape; v1 has
 only allow items. As the original, only services and policies are read.
+
+The masking rules run on each raw page before it is parsed, as the original's ``SEARCH_REPLACE`` pipe, so a rule written
+against Ranger's own output (v1 or v2) matches; the steps then store the pages' rows as compact JSON.
 """
 
 import json
@@ -13,7 +16,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
-from databricks.labs.lakebridge.resources.assessments.hadoop.rest_client import HadoopHttpError, RestClient
+from databricks.labs.lakebridge.resources.assessments.hadoop.rest_client import HadoopHttpError, RestClient, parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -31,46 +34,59 @@ _V1_WARNING = (
 
 # A page fetcher: start index -> (rows, the server's total or None).
 PageFetch = Callable[[int], tuple[list[Any], int | None]]
+# The masking rules, applied to each raw page before it is parsed.
+Mask = Callable[[str], str]
 
 
-def list_services(client: RestClient) -> list[dict[str, Any]]:
+def _unmasked(text: str) -> str:
+    return text
+
+
+def list_services(client: RestClient, *, mask: Mask = _unmasked) -> list[dict[str, Any]]:
     """Every Ranger service, in the v2 shape (v1 when v2 is absent)."""
     try:
-        return _page_through(_list_page(client, V2_SERVICE_PATH))
+        return _page_through(_list_page(client, V2_SERVICE_PATH, mask))
     except HadoopHttpError as e:
         if e.status_code != _NOT_FOUND:
             raise
         logger.warning(_V1_WARNING % "service")
-        repositories = _page_through(_wrapped_page(client, V1_REPOSITORY_PATH, "vXRepositories"))
+        repositories = _page_through(_wrapped_page(client, V1_REPOSITORY_PATH, "vXRepositories", mask))
         return [_repository_as_service(repository) for repository in repositories]
 
 
-def list_policies(client: RestClient) -> list[dict[str, Any]]:
+def list_policies(client: RestClient, *, mask: Mask = _unmasked) -> list[dict[str, Any]]:
     """Every policy, in the v2 shape (v1, translated, when v2 is absent)."""
     try:
-        return _page_through(_list_page(client, V2_POLICY_PATH))
+        return _page_through(_list_page(client, V2_POLICY_PATH, mask))
     except HadoopHttpError as e:
         if e.status_code != _NOT_FOUND:
             raise
     logger.warning(_V1_WARNING % "policy")
-    return [_policy_as_v2(policy) for policy in _page_through(_wrapped_page(client, V1_POLICY_PATH, "vXPolicies"))]
+    policies = _page_through(_wrapped_page(client, V1_POLICY_PATH, "vXPolicies", mask))
+    return [_policy_as_v2(policy) for policy in policies]
 
 
-def _list_page(client: RestClient, path: str) -> PageFetch:
+def _get_page(client: RestClient, path: str, start: int, mask: Mask) -> Any:
+    """One page, masked as Ranger sent it, then parsed."""
+    text = client.get_text(path, {"pageSize": PAGE_SIZE, "startIndex": start})
+    return parse_json(mask(text), path, client.base_url)
+
+
+def _list_page(client: RestClient, path: str, mask: Mask) -> PageFetch:
     """One page of a v2 endpoint, which answers with a top-level array."""
 
     def fetch(start: int) -> tuple[list[Any], int | None]:
-        body = client.get_json(path, {"pageSize": PAGE_SIZE, "startIndex": start})
+        body = _get_page(client, path, start, mask)
         return (body if isinstance(body, list) else []), None
 
     return fetch
 
 
-def _wrapped_page(client: RestClient, path: str, key: str) -> PageFetch:
+def _wrapped_page(client: RestClient, path: str, key: str, mask: Mask) -> PageFetch:
     """One page of an endpoint that wraps its rows in ``key`` and reports ``totalCount``."""
 
     def fetch(start: int) -> tuple[list[Any], int | None]:
-        body = client.get_json(path, {"pageSize": PAGE_SIZE, "startIndex": start})
+        body = _get_page(client, path, start, mask)
         if not isinstance(body, dict):
             return [], None
         rows = body.get(key)

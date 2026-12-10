@@ -424,3 +424,64 @@ def test_run_step_writes_the_policies_table_from_the_configured_ranger(
     assert message == "ranger_policies extracted 24 rows"
     assert built == [(_RANGER_URL, "admin", "pw")]
     assert _V2_POLICY in fake.paths()
+
+
+# ---- masking -------------------------------------------------------------------------------------------------------
+
+
+def _run_masked_policies(handler: Handler, rules: str, tmp_path: Path) -> duckdb.DuckDBPyConnection:
+    """Run the ranger_policies step against ``handler`` with ``rules`` as the masking rules file."""
+    client, _ = _client(handler)
+    rules_file = tmp_path / "sed.txt"
+    rules_file.write_text(rules, encoding="utf-8")
+    creds = tmp_path / ".credentials.yml"
+    creds.write_text(
+        "hadoop:\n  distribution: hdp\n"
+        f"  search_replace_file: {rules_file}\n"
+        f"  ranger:\n    url: {_RANGER_URL}\n    username: admin\n    password: pw\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "extract.db"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(hadoop_config, "RestClient", lambda *_args, **_kwargs: client)
+        extract.run_step(
+            step="ranger_policies",
+            endpoint="ranger",
+            fetch=endpoints.ranger_policies,
+            sql_dir=_SQL_DIR,
+            db_path=str(db_path),
+            creds_file=creds,
+        )
+    return duckdb.connect(str(db_path), read_only=True)
+
+
+def test_masking_rules_run_once_on_the_raw_v2_body(tmp_path: Path) -> None:
+    # As Ranger writes it: no spaces after separators, and non-ASCII text as is.
+    body = (
+        '[{"id":1,"service":"sim_hadoop","name":"etl","description":"Données de la société",'
+        '"resources":{"path":{"values":["/data/société"]}},"policyItems":[{"users":["etl_svc"]}]}]'
+    )
+
+    def ranger_v2(_path: str, params: dict) -> str:
+        return body if int(params.get("startIndex", 0)) == 0 else "[]"
+
+    rules = 's/"description":"[^"]*"/"description":"x"/g\ns/société/masked-1/g\ns/etl_svc/etl_svc_m/g\n'
+    with _run_masked_policies(ranger_v2, rules, tmp_path) as conn:
+        [(description, resources)] = conn.execute("SELECT description, resources FROM ranger_policies").fetchall()
+        [(stored,)] = conn.execute("SELECT CAST(body AS VARCHAR) FROM hadoop_raw_responses").fetchall()
+
+    assert description == "x"
+    assert json.loads(resources) == {"path": {"values": ["/data/masked-1"]}}
+    assert "soci" not in stored and "\\u00e9" not in stored
+    assert "etl_svc_m" in stored and "etl_svc_m_m" not in stored  # the rules ran once
+
+
+def test_masking_rules_match_the_raw_v1_body(tmp_path: Path) -> None:
+    # A rule written against v1's own field names, which the translation renames to the v2 ones.
+    rules = 's/"policyName":"payroll-hr-only"/"policyName":"masked-policy"/g\ns/hr_db/masked_db/g\n'
+    with _run_masked_policies(_ranger_v1_only, rules, tmp_path) as conn:
+        names = {row[0] for row in conn.execute("SELECT name FROM ranger_policies").fetchall()}
+        [(resources,)] = conn.execute("SELECT resources FROM ranger_policies WHERE name = 'masked-policy'").fetchall()
+
+    assert "masked-policy" in names and "payroll-hr-only" not in names
+    assert json.loads(resources)["database"] == {"values": ["masked_db"]}
