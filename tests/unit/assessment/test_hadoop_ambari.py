@@ -643,8 +643,7 @@ def test_the_blueprint_configurations_step_reuses_the_blueprint_step_s_response(
             "SELECT step, CAST(body AS VARCHAR) FROM hadoop_raw_responses WHERE step LIKE 'ambari_blueprint%' ORDER BY step"
         ).fetchall()
         rows = conn.execute("SELECT COUNT(*) FROM ambari_blueprint_configurations").fetchone()
-    assert [step for step, _ in bodies] == ["ambari_blueprint", "ambari_blueprint_configurations"]
-    assert bodies[0][1] == bodies[1][1]  # each step still keeps its own raw rows
+    assert [step for step, _ in bodies] == ["ambari_blueprint"]  # the response is stored once, by the step that read it
     assert rows is not None and rows[0] > 0
 
 
@@ -657,3 +656,6 @@ def test_the_blueprint_configurations_step_fetches_when_the_blueprint_step_store
 
     assert "from the" not in message
     assert f"{_BASE}{_CLUSTER}?format=blueprint" in seen
+    with duckdb.connect(str(tmp_path / "extract.db"), read_only=True) as conn:
+        steps = conn.execute("SELECT DISTINCT step FROM hadoop_raw_responses").fetchall()
+    assert steps == [("ambari_blueprint_configurations",)]  # what it fetched itself is stored

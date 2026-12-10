@@ -325,7 +325,9 @@ def test_spark_attempts_reuse_the_spark_applications_response(monkeypatch: pytes
     with duckdb.connect(str(db_path), read_only=True) as conn:
         apps = {row[0] for row in _rows(conn, "SELECT application_id FROM spark_applications")}
         attempts = {row[0] for row in _rows(conn, "SELECT application_id FROM spark_application_attempts")}
+        raw_steps = _rows(conn, "SELECT step, COUNT(*) FROM hadoop_raw_responses GROUP BY step")
     assert attempts == apps
+    assert raw_steps == [("spark_applications", 1)]  # the shared response is stored once
 
 
 def test_running_spark_attempt_has_no_end_time(tmp_path: Path) -> None:

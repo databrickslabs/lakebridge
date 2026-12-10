@@ -64,7 +64,8 @@ FIRST_DAEMON_STEPS: frozenset[str] = frozenset({"impala_backends"})
 Fetch = Callable[[RestClient, HadoopConfig, ExtractRun], Iterable[str]]
 
 # Every masked response body a step read, as the original profiler saved it, so nothing it kept is lost. Each step
-# replaces its own rows in the same transaction as its table.
+# replaces its own rows in the same transaction as its table. A step that reuses an earlier step's response
+# (SHARED_RESPONSE_STEPS) stores none: the response is stored once, under the step that read it.
 RAW_RESPONSES_TABLE = "hadoop_raw_responses"
 RAW_RESPONSES_DDL = (
     f"CREATE TABLE IF NOT EXISTS {RAW_RESPONSES_TABLE} "
@@ -199,13 +200,14 @@ def _extract(
     source = SHARED_RESPONSE_STEPS.get(step)
     shared = stored_bodies(db_path, source) if source else []
     if source and shared:
-        # Already masked by the source step.
+        # Already masked, and stored, by the source step.
         row_count = write_table(
             step=step,
             sql_dir=sql_dir,
             db_path=db_path,
             bodies=shared,
             params={"distribution": config.distribution},
+            store_raw=False,
         )
         return f"{step} extracted {row_count} rows (from the {source} response)", True
     if endpoint in IMPALA_DIRECT_ENDPOINTS:
@@ -368,7 +370,9 @@ def write_table(
     bodies: Iterable[str],
     params: dict[str, str],
     streaming: bool = False,
+    store_raw: bool = True,
 ) -> int:
+    """Write the step's table from ``bodies``; with ``store_raw``, also keep each body in ``hadoop_raw_responses``."""
     sql = (sql_dir / f"{step}.sql").read_text(encoding="utf-8").strip().rstrip(";")
     ddl = (sql_dir / f"{step}_ddl.sql").read_text(encoding="utf-8").strip()
     # DuckDB rejects unused named parameters.
@@ -388,20 +392,22 @@ def write_table(
                 for sequence, body in enumerate(bodies, start=1):
                     conn.execute("DELETE FROM raw_documents")
                     conn.execute("INSERT INTO raw_documents VALUES (CAST(? AS JSON))", [body])
-                    conn.execute(
-                        f"INSERT INTO {RAW_RESPONSES_TABLE} SELECT ?, ?, ?, doc FROM raw_documents",
-                        [step, sequence, extracted_at],
-                    )
+                    if store_raw:
+                        conn.execute(
+                            f"INSERT INTO {RAW_RESPONSES_TABLE} SELECT ?, ?, ?, doc FROM raw_documents",
+                            [step, sequence, extracted_at],
+                        )
                     conn.execute(f"INSERT INTO {step} SELECT * FROM ({sql})", bound)
             else:
                 docs = list(bodies)
                 conn.register("_bodies", pd.DataFrame({"sequence": range(1, len(docs) + 1), "doc": docs}))
                 conn.execute("INSERT INTO raw_documents SELECT CAST(doc AS JSON) FROM _bodies ORDER BY sequence")
-                conn.execute(
-                    f"INSERT INTO {RAW_RESPONSES_TABLE} "
-                    "SELECT ?, CAST(sequence AS INTEGER), ?, CAST(doc AS JSON) FROM _bodies ORDER BY sequence",
-                    [step, extracted_at],
-                )
+                if store_raw:
+                    conn.execute(
+                        f"INSERT INTO {RAW_RESPONSES_TABLE} "
+                        "SELECT ?, CAST(sequence AS INTEGER), ?, CAST(doc AS JSON) FROM _bodies ORDER BY sequence",
+                        [step, extracted_at],
+                    )
                 conn.unregister("_bodies")
                 conn.execute(f"INSERT INTO {step} SELECT * FROM ({sql})", bound)
             # Optional work across all bodies, such as one row per query when a query is on several pages.
