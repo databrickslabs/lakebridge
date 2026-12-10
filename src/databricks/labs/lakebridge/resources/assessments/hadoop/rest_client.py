@@ -162,7 +162,7 @@ class RestClient:
             except requests.ConnectionError as e:
                 if attempt >= MAX_ATTEMPTS:
                     raise HadoopApiError(
-                        f"GET {path} from {self._base_url} failed after {MAX_ATTEMPTS} attempts: " f"{type(e).__name__}"
+                        f"GET {path} from {self._base_url} failed after {MAX_ATTEMPTS} attempts: {type(e).__name__}"
                     ) from e
                 logger.warning(f"GET {path} from {self._base_url} failed ({type(e).__name__}); retrying")
                 self._sleep(RETRY_BACKOFF_SECONDS * attempt)
@@ -187,11 +187,20 @@ def find_active_resource_manager(
     ``make_client`` builds each client (for example a Kerberos one); the default is a plain ``RestClient``.
     """
     build = make_client or (lambda url: RestClient(url, username=username, password=password, verify=verify))
+    client, _ = probe_active_resource_manager(urls, make_client=build)
+    return client
+
+
+def probe_active_resource_manager(
+    urls: Sequence[str], *, make_client: Callable[[str], RestClient]
+) -> tuple[RestClient, str]:
+    """The client for the ACTIVE ResourceManager and the ``/ws/v1/cluster/info`` body that showed it is active."""
     failures: list[str] = []
     for url in urls:
-        client = build(url)
+        client = make_client(url)
         try:
-            info = client.get_json(CLUSTER_INFO_PATH)
+            text = client.get_text(CLUSTER_INFO_PATH)
+            info = parse_json(text, CLUSTER_INFO_PATH, client.base_url)
         except HadoopApiError as e:
             failures.append(str(e))
             continue
@@ -199,6 +208,6 @@ def find_active_resource_manager(
         ha_state = cluster_info.get("haState") if isinstance(cluster_info, dict) else None
         if ha_state == ACTIVE_HA_STATE:
             logger.info(f"Using the active ResourceManager at {client.base_url}")
-            return client
+            return client, text
         failures.append(f"{client.base_url} reports haState {ha_state!r}")
     raise HadoopApiError("No ACTIVE ResourceManager found: " + "; ".join(failures))

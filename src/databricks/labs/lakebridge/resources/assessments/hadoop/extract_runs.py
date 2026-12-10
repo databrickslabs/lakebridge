@@ -10,6 +10,8 @@ no inventory already collected. The tracker is ``hadoop_extract_tracker.json`` n
 * ``completed_inventory_steps``: inventory steps (``STEP_KINDS``) done in the initial extract; incremental runs skip
   them, and the rest run again, which finishes a partly failed initial extract.
 * ``started_runs``: the runs that started an initial extract in this tracker (the last ``STARTED_RUNS_KEPT``).
+* ``active_resource_manager``: the run, and the URL, of the ResourceManager a run's first YARN step found ACTIVE, so its
+  later YARN steps use it without probing every RM again; any run records its own, on any kind of run.
 
 A run that finds another run's unfinished initial extract starts it again, but only once: at its first step, before it
 has started one. A run whose extract another run has since started again does not take it back; it extracts into its
@@ -117,6 +119,8 @@ class ExtractRun:
     completed: frozenset[str] = frozenset()
     # The tracker's initial_run_db when this run resolved it; a run records only while it is unchanged.
     tracker_owner: str | None = None
+    # The URL of the ResourceManager this run's earlier YARN step found ACTIVE, if any.
+    active_resource_manager: str | None = None
 
 
 def resolve_run(db_path: str | Path) -> ExtractRun:
@@ -137,6 +141,8 @@ def resolve_run(db_path: str | Path) -> ExtractRun:
             tracker = _fresh_tracker(run_db, started_before=tracker["started_runs"])
             _write_tracker(tracker_path, tracker)
     owner = tracker["initial_run_db"]
+    recorded_rm = tracker["active_resource_manager"]
+    active_rm = recorded_rm["url"] if recorded_rm and recorded_rm["run_db"] == run_db else None
     if not tracker["initial_completed"]:
         if owner != run_db:
             # Another run started the extract again after this one did: extract, but record nothing (the owner never
@@ -145,10 +151,22 @@ def resolve_run(db_path: str | Path) -> ExtractRun:
                 f"Run {run_db} does not record its initial extract: a later run ({owner}) started it again; "
                 f"this run's data stays in {run_db}"
             )
-            return ExtractRun(run_db=run_db, initial=True, tracker_owner=run_db)
-        return ExtractRun(run_db=run_db, initial=True, tracker_owner=owner)
+            return ExtractRun(run_db=run_db, initial=True, tracker_owner=run_db, active_resource_manager=active_rm)
+        return ExtractRun(run_db=run_db, initial=True, tracker_owner=owner, active_resource_manager=active_rm)
     completed = frozenset(tracker["completed_inventory_steps"])
-    return ExtractRun(run_db=run_db, initial=False, completed=completed, tracker_owner=owner)
+    return ExtractRun(
+        run_db=run_db, initial=False, completed=completed, tracker_owner=owner, active_resource_manager=active_rm
+    )
+
+
+def record_active_resource_manager(db_path: str | Path, run: ExtractRun, url: str) -> None:
+    """Record the ResourceManager this run found ACTIVE, for its later YARN steps."""
+    tracker_path = Path(db_path).parent / TRACKER_FILE_NAME
+    with _tracker_lock(tracker_path):
+        tracker = _read_tracker(tracker_path)
+        if tracker is None:
+            return
+        _write_tracker(tracker_path, {**tracker, "active_resource_manager": {"run_db": run.run_db, "url": url}})
 
 
 def record_initial_gate(db_path: str | Path, run: ExtractRun) -> None:
@@ -206,6 +224,7 @@ def _fresh_tracker(run_db: str, started_before: list[str] | None = None) -> dict
         "yarn_cluster_info_run_db": None,
         "completed_inventory_steps": [],
         "started_runs": [*(started_before or []), run_db][-STARTED_RUNS_KEPT:],
+        "active_resource_manager": None,
     }
 
 
@@ -298,11 +317,19 @@ def _read_tracker(tracker_path: Path) -> dict[str, Any] | None:
         tracker["completed_inventory_steps"] = steps
         tracker["initial_completed"] = completed
         tracker["started_runs"] = started
+        tracker["active_resource_manager"] = _recorded_resource_manager(tracker.get("active_resource_manager"))
     except ValueError as e:
         raise RuntimeError(
             f"{tracker_path} is not a valid Hadoop extract tracker ({e}); delete it to force an initial extract"
         ) from e
     return tracker
+
+
+def _recorded_resource_manager(raw: Any) -> dict[str, str] | None:
+    """The recorded active ResourceManager, or None when absent or not in the expected shape (it is only a shortcut)."""
+    if isinstance(raw, dict) and isinstance(raw.get("run_db"), str) and isinstance(raw.get("url"), str):
+        return {"run_db": raw["run_db"], "url": raw["url"]}
+    return None
 
 
 def _write_tracker(tracker_path: Path, tracker: dict[str, Any]) -> None:

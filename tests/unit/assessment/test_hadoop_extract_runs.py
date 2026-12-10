@@ -31,7 +31,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.extract_runs import
     resolve_run,
 )
 from databricks.labs.lakebridge.resources.assessments.hadoop.hadoop_config import parse_hadoop_config
-from databricks.labs.lakebridge.resources.assessments.hadoop.rest_client import RestClient
+from databricks.labs.lakebridge.resources.assessments.hadoop.rest_client import HadoopApiError, RestClient
 
 _HADOOP = Path(extract.__file__).resolve().parent
 _FIXTURES = Path(__file__).resolve().parents[2] / "resources" / "assessments" / "hadoop"
@@ -56,10 +56,18 @@ def _fixed_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(endpoints, "datetime", _FixedDatetime)
 
 
+class _ActiveRM:
+    base_url = "http://rm:8088"  # the URL in _creds
+
+
+def _probe_active(_urls: Any, **_kwargs: Any) -> tuple[Any, str]:
+    return _ActiveRM(), _fixture("cluster_info_active.json")
+
+
 @pytest.fixture(autouse=True)
 def _reachable_resource_manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The YARN steps find an active ResourceManager; these tests fake one, so no network is needed."""
-    monkeypatch.setattr(extract, "find_active_resource_manager", lambda urls, make_client: object())
+    monkeypatch.setattr(extract, "probe_active_resource_manager", _probe_active)
     yield
 
 
@@ -102,15 +110,17 @@ def _run(tmp_path: Path, db_name: str, step: str, endpoint: str, fetch: Callable
 
 
 def _yarn_ok(tmp_path: Path, db_name: str) -> str:
-    return _run(tmp_path, db_name, "yarn_cluster_info", "yarn", lambda *_: [_fixture("cluster_info_active.json")])
+    # The step's body is the probe's (_probe_active), so the fetch is not called.
+    return _run(tmp_path, db_name, "yarn_cluster_info", "yarn", lambda *_: pytest.fail("cluster/info read twice"))
 
 
 def _yarn_down(tmp_path: Path, db_name: str) -> None:
-    def down(*_: Any) -> list[str]:
-        raise RuntimeError("Connection refused: 127.0.0.1:59999")
+    def down(*_: Any, **__: Any) -> tuple[Any, str]:
+        raise HadoopApiError("No ACTIVE ResourceManager found: Connection refused: 127.0.0.1:59999")
 
-    with pytest.raises(RuntimeError, match="Connection refused"):
-        _run(tmp_path, db_name, "yarn_cluster_info", "yarn", down)
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(RuntimeError, match="Connection refused"):
+        patch.setattr(extract, "probe_active_resource_manager", down)
+        _run(tmp_path, db_name, "yarn_cluster_info", "yarn", lambda *_: pytest.fail("no ResourceManager answered"))
 
 
 def _complete_initial(tmp_path: Path, db_name: str) -> None:
@@ -140,7 +150,73 @@ def test_first_run_with_no_tracker_is_initial_and_creates_the_tracker(tmp_path: 
         "initial_run_db": "profiler_extract_a.db",
         "started_runs": ["profiler_extract_a.db"],
         "yarn_cluster_info_run_db": None,
+        "active_resource_manager": None,
     }
+
+
+def _counting_probe(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    probes: list[int] = []
+
+    def probe(urls: Any, *, make_client: Any) -> tuple[Any, str]:
+        probes.append(1)
+        return _probe_active(urls, make_client=make_client)
+
+    monkeypatch.setattr(extract, "probe_active_resource_manager", probe)
+    return probes
+
+
+def _nodes_from(seen: list[str]) -> Callable[..., list[str]]:
+    def fetch(client: Any, *_: Any) -> list[str]:
+        seen.append(client.base_url)
+        return [_fixture("yarn_nodes_empty.json")]
+
+    return fetch
+
+
+def test_later_yarn_steps_use_the_resource_manager_the_first_one_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probes = _counting_probe(monkeypatch)
+    seen: list[str] = []
+
+    _yarn_ok(tmp_path, "run_a.db")
+    _run(tmp_path, "run_a.db", "yarn_nodes", "yarn", _nodes_from(seen))
+    _run(tmp_path, "run_a.db", "yarn_cluster_metrics", "yarn", _nodes_from(seen))
+
+    assert len(probes) == 1
+    assert seen == ["http://rm:8088", "http://rm:8088"]
+    assert _tracker(tmp_path)["active_resource_manager"] == {"run_db": "run_a.db", "url": "http://rm:8088"}
+
+
+def test_a_failing_recorded_resource_manager_is_probed_for_again_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probes = _counting_probe(monkeypatch)
+    _yarn_ok(tmp_path, "run_a.db")
+    attempts: list[str] = []
+
+    def fails_once(client: Any, *_: Any) -> list[str]:
+        attempts.append(client.base_url)
+        if len(attempts) == 1:
+            raise HadoopApiError(
+                "GET /ws/v1/cluster/nodes from http://rm:8088 failed after 3 attempts: ConnectionError"
+            )
+        return ['{"nodes": null}']
+
+    message = _run(tmp_path, "run_a.db", "yarn_nodes", "yarn", fails_once)
+
+    assert message.startswith("yarn_nodes extracted")
+    assert len(probes) == 2 and len(attempts) == 2
+
+
+def test_another_runs_resource_manager_is_not_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    probes = _counting_probe(monkeypatch)
+    _yarn_ok(tmp_path, "run_a.db")
+
+    _run(tmp_path, "run_b.db", "yarn_nodes", "yarn", _nodes_from([]))
+
+    assert len(probes) == 2  # run B probes for itself
+    assert _tracker(tmp_path)["active_resource_manager"]["run_db"] == "run_b.db"
 
 
 def test_steps_of_the_same_run_agree_on_its_kind(tmp_path: Path) -> None:

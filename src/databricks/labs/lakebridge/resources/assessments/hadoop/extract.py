@@ -28,6 +28,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.extract_runs import
     ExtractRun,
     StepKind,
     finish_run,
+    record_active_resource_manager,
     record_initial_gate,
     record_inventory_step,
     resolve_run,
@@ -41,7 +42,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.hadoop_config impor
 from databricks.labs.lakebridge.resources.assessments.hadoop.rest_client import (
     HadoopApiError,
     RestClient,
-    find_active_resource_manager,
+    probe_active_resource_manager,
 )
 
 logger = get_logger(__file__)
@@ -228,10 +229,15 @@ def _extract(
             return f"{step} extracted {row_count} rows (skipped {len(failures)} unreadable daemon(s): {skipped})", True
         return f"{step} extracted {row_count} rows", True
     if endpoint == "yarn":
-        if config.yarn is None:
-            raise HadoopConfigError("hadoop.yarn is not configured; the YARN steps need it")
-        client = find_active_resource_manager(config.yarn.urls, make_client=config.yarn.client)
-    elif endpoint == "spark_history":
+        row_count = write_table(
+            step=step,
+            sql_dir=sql_dir,
+            db_path=db_path,
+            bodies=[config.mask(body) for body in _yarn_bodies(step, fetch, config, db_path, run)],
+            params={"distribution": config.distribution},
+        )
+        return f"{step} extracted {row_count} rows", True
+    if endpoint == "spark_history":
         if config.spark_history is None:
             return "skipped: not configured (hadoop.spark_history is absent)", False
         client = config.spark_history.client(config.spark_history.urls[0])
@@ -264,6 +270,29 @@ def _extract(
         streaming=endpoint == "impala",
     )
     return f"{step} extracted {row_count} rows", True
+
+
+def _yarn_bodies(step: str, fetch: Fetch, config: HadoopConfig, db_path: str, run: ExtractRun) -> list[str]:
+    """The step's bodies from the ACTIVE ResourceManager, probing the RMs only when this run has not found it yet.
+
+    The first YARN step of a run probes ``/ws/v1/cluster/info`` on each RM and records the active one; later steps use
+    it directly, and probe again (once) only when it fails, as after a failover that left it unreachable. The
+    ``yarn_cluster_info`` step's own request is the probe's, so its body is reused.
+    """
+    yarn = config.yarn
+    if yarn is None:
+        raise HadoopConfigError("hadoop.yarn is not configured; the YARN steps need it")
+    recorded = run.active_resource_manager
+    if recorded in yarn.urls:
+        try:
+            return list(fetch(yarn.client(recorded), config, run))
+        except HadoopApiError as e:
+            logger.warning(f"{step}: the active ResourceManager found earlier in this run failed ({e}); probing again")
+    client, cluster_info = probe_active_resource_manager(yarn.urls, make_client=yarn.client)
+    record_active_resource_manager(db_path, run, client.base_url)
+    if step == INITIAL_GATE_STEP:
+        return [cluster_info]
+    return list(fetch(client, config, run))
 
 
 def _impala_clients(endpoint: str, impala: ImpalaConfig | None) -> list[RestClient] | str:
