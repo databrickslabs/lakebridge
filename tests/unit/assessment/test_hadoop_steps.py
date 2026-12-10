@@ -12,8 +12,8 @@ import pytest
 import requests
 import yaml
 
-from databricks.labs.lakebridge.resources.assessments.hadoop import extract
-from databricks.labs.lakebridge.resources.assessments.hadoop.endpoints import yarn_applications
+from databricks.labs.lakebridge.resources.assessments.hadoop import extract, hadoop_config
+from databricks.labs.lakebridge.resources.assessments.hadoop.endpoints import spark_applications, yarn_applications
 from databricks.labs.lakebridge.resources.assessments.hadoop.extract_runs import ExtractRun
 from databricks.labs.lakebridge.resources.assessments.hadoop.hadoop_config import (
     HadoopConfigError,
@@ -286,6 +286,46 @@ def test_spark_attempts_are_one_row_each_and_missing_attempt_id_is_null(tmp_path
         ("application_1795437591388_0005", None, 10353, True),
         ("application_1795437591388_0006", "1", 12328, True),
     ]
+
+
+def test_spark_attempts_reuse_the_spark_applications_response(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Both Spark steps read /api/v1/applications; the attempts step takes it from the extract, not the server."""
+    requests_made: list[str] = []
+
+    class _SparkHistory:
+        base_url = "http://shs.example.net:18080"
+
+        def get_text(self, path: str, _params: dict | None = None) -> str:
+            requests_made.append(path)
+            return _fixture("spark_applications_vanilla.json")
+
+    monkeypatch.setattr(hadoop_config, "RestClient", lambda *_args, **_kwargs: _SparkHistory())
+    creds = tmp_path / ".credentials.yml"
+    creds.write_text(
+        yaml.safe_dump({"hadoop": {"distribution": "oth", "spark_history": {"url": _SparkHistory.base_url}}}),
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "extract.db"
+
+    def run(step: str) -> str:
+        return extract.run_step(
+            step=step,
+            endpoint="spark_history",
+            fetch=spark_applications,
+            sql_dir=_SQL_DIR,
+            db_path=str(db_path),
+            creds_file=creds,
+        )
+
+    run("spark_applications")
+    message = run("spark_application_attempts")
+
+    assert message == "spark_application_attempts extracted 3 rows (from the spark_applications response)"
+    assert requests_made == ["/api/v1/applications"]
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        apps = {row[0] for row in _rows(conn, "SELECT application_id FROM spark_applications")}
+        attempts = {row[0] for row in _rows(conn, "SELECT application_id FROM spark_application_attempts")}
+    assert attempts == apps
 
 
 def test_running_spark_attempt_has_no_end_time(tmp_path: Path) -> None:

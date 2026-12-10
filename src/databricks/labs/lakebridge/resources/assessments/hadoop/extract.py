@@ -76,6 +76,7 @@ SELF_MASKED_ENDPOINTS: frozenset[str] = frozenset({"ranger"})
 # Steps that read the same response as an earlier step: they reuse its stored bodies from this run's extract instead
 # of asking the service again, and fetch only when it stored none (it failed, or an incremental run skipped it).
 SHARED_RESPONSE_STEPS: dict[str, str] = {
+    "spark_application_attempts": "spark_applications",
     "yarn_scheduler_queue_partitions": "yarn_scheduler_queues",
     "ranger_policy_items": "ranger_policies",
     "ambari_blueprint_configurations": "ambari_blueprint",
