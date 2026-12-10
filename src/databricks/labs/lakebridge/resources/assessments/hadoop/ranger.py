@@ -97,13 +97,14 @@ def _wrapped_page(client: RestClient, path: str, key: str, mask: Mask) -> PageFe
 
 
 def _page_through(fetch_page: PageFetch) -> list[dict[str, Any]]:
-    """Read pages until one adds no new rows or the total is reached, deduplicating by ``id``.
+    """Read pages until one adds no new rows or the total is reached, deduplicating by ``id`` (or content).
 
-    The next start is the count returned, so a smaller server page size still reads to the end, and a server that
-    ignores ``startIndex`` stops instead of looping.
+    The next start is the count returned, so a smaller server page size still reads to the end, and a server or proxy
+    that ignores ``startIndex`` stops instead of looping: its next page repeats rows already read, which a row without
+    an ``id`` is recognised by too.
     """
     collected: list[dict[str, Any]] = []
-    seen: set[Any] = set()
+    seen: set[tuple[str, Any]] = set()
     start = 0
     while True:
         rows, total = fetch_page(start)
@@ -111,19 +112,33 @@ def _page_through(fetch_page: PageFetch) -> list[dict[str, Any]]:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            row_id = row.get("id")
-            if row_id is not None:
-                if row_id in seen:
-                    continue
-                seen.add(row_id)
+            key = _row_key(row)
+            if key in seen:
+                continue
+            seen.add(key)
             collected.append(row)
             added += 1
+        if rows and not added:
+            # Ranger answers a start past the end with no rows; repeating rows means startIndex was ignored.
+            logger.warning(
+                f"Ranger returned only rows already read for startIndex={start}, so it (or a proxy in front of it) "
+                f"ignores startIndex; the {len(collected)} rows read so far are kept, and any later rows are missing"
+            )
+            break
         start += len(rows)
-        if not rows or not added:
+        if not rows:
             break
         if total is not None and start >= total:
             break
     return collected
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, Any]:
+    """A row's identity: its ``id``, or, without a usable one, its whole content."""
+    row_id = row.get("id")
+    if isinstance(row_id, (str, int)) and not isinstance(row_id, bool):
+        return ("id", row_id)
+    return ("content", json.dumps(row, sort_keys=True, default=str))
 
 
 def _split_values(values: Any) -> list[str]:

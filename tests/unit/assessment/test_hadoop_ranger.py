@@ -223,12 +223,45 @@ def test_v2_paging_reads_past_a_capped_page_and_dedupes_repeated_rows() -> None:
     assert all(params["pageSize"] == ranger.PAGE_SIZE for _, params in fake.requests)
 
 
-def test_v2_paging_stops_when_the_server_ignores_the_start_index() -> None:
+def test_v2_paging_stops_when_the_server_ignores_the_start_index(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
     policies = _fixture_json("ranger_policies_v2.json")[:5]
     client, fake = _client(lambda path, params: json.dumps(policies))
 
     assert len(ranger.list_policies(client)) == 5
     assert len(fake.requests) == 2  # the second page adds nothing, so the read ends
+    assert "ignores startIndex; the 5 rows read so far are kept" in caplog.text
+
+
+def test_v2_paging_to_the_end_logs_no_warning(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    policies = _fixture_json("ranger_policies_v2.json")
+    client, _ = _client(lambda path, params: json.dumps(_page(policies, params, cap=10)))
+
+    assert len(ranger.list_policies(client)) == 24
+    assert "startIndex" not in caplog.text
+
+
+@pytest.mark.parametrize("missing_id", [None, "absent", ["not", "hashable"]], ids=["null", "absent", "a list"])
+def test_v2_paging_stops_when_the_server_ignores_the_start_index_and_rows_have_no_id(missing_id: Any) -> None:
+    rows = []
+    for policy in _fixture_json("ranger_policies_v2.json")[:5]:
+        row = {key: value for key, value in policy.items() if key != "id"}
+        if missing_id != "absent":
+            row["id"] = missing_id
+        rows.append(row)
+    client, fake = _client(lambda path, params: json.dumps(rows))
+
+    assert len(ranger.list_policies(client)) == 5
+    assert len(fake.requests) == 2  # the second page repeats the first, so the read ends
+
+
+def test_v2_paging_keeps_distinct_rows_without_an_id_across_pages() -> None:
+    rows = [{"name": f"policy-{i}", "service": "sim_hive"} for i in range(7)]
+    client, fake = _client(lambda path, params: json.dumps(_page(rows, params, cap=3)))
+
+    assert [row["name"] for row in ranger.list_policies(client)] == [f"policy-{i}" for i in range(7)]
+    assert [params["startIndex"] for _, params in fake.requests] == [0, 3, 6, 7]
 
 
 def test_v2_services_are_paged_like_policies() -> None:
