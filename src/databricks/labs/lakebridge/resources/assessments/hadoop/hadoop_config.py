@@ -444,8 +444,10 @@ def _verify(raw: Any, section: str) -> bool | str:
             return True
         if text.lower() in ("false", "no"):
             return False
-        if text and Path(text).is_file():
-            return text
+        # A leading ~ is expanded, as for the keytab and krb5_config: neither requests nor curl expands it.
+        bundle = Path(text).expanduser()
+        if text and bundle.is_file():
+            return str(bundle)
         if text:
             raise HadoopConfigError(f"hadoop.{section}.verify_ssl: CA bundle not found at {text!r}")
     raise HadoopConfigError(f"hadoop.{section}.verify_ssl must be true, false or a path to a CA bundle")

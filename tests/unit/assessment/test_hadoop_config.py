@@ -186,6 +186,24 @@ def test_verify_ssl_accepts_an_existing_ca_bundle(tmp_path: Path) -> None:
     assert parse_hadoop_config(raw).yarn.verify == str(bundle)  # type: ignore[union-attr]
 
 
+def test_verify_ssl_expands_a_leading_tilde_in_the_ca_bundle_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "certs").mkdir()
+    (tmp_path / "certs" / "ca.pem").write_text("synthetic", encoding="utf-8")
+    raw = _raw(
+        yarn={"urls": ["https://rm1:8090"], "verify_ssl": "~/certs/ca.pem"},
+        ranger={"url": "https://ranger:6182", "verify_ssl": " ~/certs/ca.pem "},
+    )
+
+    config = parse_hadoop_config(raw)
+
+    # requests and curl get the expanded path: neither expands ~ itself.
+    assert config.yarn.verify == str(tmp_path / "certs" / "ca.pem")  # type: ignore[union-attr]
+    assert config.ranger.verify == str(tmp_path / "certs" / "ca.pem")  # type: ignore[union-attr]
+
+
 def test_load_hadoop_config_reads_the_hadoop_section(tmp_path: Path) -> None:
     creds = tmp_path / ".credentials.yml"
     creds.write_text(
