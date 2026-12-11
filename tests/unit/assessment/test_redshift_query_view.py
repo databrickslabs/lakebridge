@@ -42,7 +42,10 @@ def _query_view_rows(conn: duckdb.DuckDBPyConnection) -> None:
         "CREATE TABLE sys_query_history (user_id INTEGER, query_id INTEGER, query_text VARCHAR, "
         "query_type VARCHAR, start_time TIMESTAMP, end_time TIMESTAMP, query_label VARCHAR, status VARCHAR)"
     )
-    rows = [(1, i, text, type_, "2026-01-01", "2026-01-01", "default", "success") for i, (text, type_, _) in enumerate(CASES)]
+    rows = [
+        (1, i, text, type_, "2026-01-01", "2026-01-01", "default", "success")
+        for i, (text, type_, _) in enumerate(CASES)
+    ]
     conn.executemany("INSERT INTO sys_query_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
     conn.execute(_QUERY_VIEW_SQL.read_text(encoding="utf-8"))
 
