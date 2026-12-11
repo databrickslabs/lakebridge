@@ -37,16 +37,23 @@ CASES = [
 ]
 
 
+def _query_view_rows(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute(
+        "CREATE TABLE sys_query_history (user_id INTEGER, query_id INTEGER, query_text VARCHAR, "
+        "query_type VARCHAR, start_time TIMESTAMP, end_time TIMESTAMP, query_label VARCHAR, status VARCHAR)"
+    )
+    rows = [
+        (1, i, text, type_, "2026-01-01", "2026-01-01", "default", "success")
+        for i, (text, type_, _) in enumerate(CASES)
+    ]
+    conn.executemany("INSERT INTO sys_query_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    conn.execute(_QUERY_VIEW_SQL.read_text(encoding="utf-8"))
+
+
 @pytest.fixture(name="query_types", scope="module")
 def fixture_query_types() -> dict[str, str]:
     with duckdb.connect() as conn:
-        conn.execute(
-            "CREATE TABLE sys_query_history (user_id INTEGER, query_id INTEGER, query_text VARCHAR, "
-            "query_type VARCHAR, start_time TIMESTAMP, end_time TIMESTAMP, query_label VARCHAR)"
-        )
-        rows = [(1, i, text, type_, "2026-01-01", "2026-01-01", "default") for i, (text, type_, _) in enumerate(CASES)]
-        conn.executemany("INSERT INTO sys_query_history VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-        conn.execute(_QUERY_VIEW_SQL.read_text(encoding="utf-8"))
+        _query_view_rows(conn)
         return dict(conn.execute("SELECT query_text, query_type FROM query_view").fetchall())
 
 
@@ -55,3 +62,23 @@ def test_query_view_classifies_statement(
     query_types: dict[str, str], query_text: str, recorded_type: str, expected: str
 ) -> None:
     assert query_types[query_text] == expected, recorded_type
+
+
+def test_query_view_drops_failed_and_epoch_sentinel_queries() -> None:
+    """A failed query can record the 2000-01-01 epoch sentinel as its start time; it must not reach query_view."""
+    with duckdb.connect() as conn:
+        conn.execute(
+            "CREATE TABLE sys_query_history (user_id INTEGER, query_id INTEGER, query_text VARCHAR, "
+            "query_type VARCHAR, start_time TIMESTAMP, end_time TIMESTAMP, query_label VARCHAR, status VARCHAR)"
+        )
+        conn.executemany(
+            "INSERT INTO sys_query_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, 1, "select ok", "SELECT", "2026-01-01", "2026-01-01", "default", "success"),
+                (1, 2, "select failed", "SELECT", "2026-01-01", "2026-01-01", "default", "failed"),
+                (1, 3, "select epoch", "SELECT", "2000-01-01", "2026-01-01", "default", "success"),
+            ],
+        )
+        conn.execute(_QUERY_VIEW_SQL.read_text(encoding="utf-8"))
+        kept = [row[0] for row in conn.execute("SELECT query_text FROM query_view").fetchall()]
+    assert kept == ["select ok"]

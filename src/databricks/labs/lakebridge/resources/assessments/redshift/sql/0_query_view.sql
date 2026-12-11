@@ -43,8 +43,10 @@ as
   from (select *
               ,replace(replace(replace(lower(query_text), chr(92) || 'n', ' '), chr(92) || 't', ' '), chr(92) || 'r', ' ') as qt
           from sys_query_history) h
- where query_label not in('metrics', 'other', 'health', 'cmstats')
-   and (query_label not like 'statement%'
+ where query_label not in('metrics', 'other', 'health', 'cmstats') 
+   and (query_label not like 'statement%' 
    and query_label not like 'stmt%')
+   and status = 'success'
+   and start_time > '2000-01-01'
  )
 ;
