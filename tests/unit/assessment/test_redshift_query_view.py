@@ -64,8 +64,8 @@ def test_query_view_classifies_statement(
     assert query_types[query_text] == expected, recorded_type
 
 
-def test_query_view_drops_failed_and_epoch_sentinel_queries() -> None:
-    """A failed query can record the 2000-01-01 epoch sentinel as its start time; it must not reach query_view."""
+def test_query_view_drops_epoch_sentinel_but_keeps_failed_queries() -> None:
+    """Failed/canceled queries with real start times stay in query_view; 2000-01-01 sentinel rows are dropped."""
     with duckdb.connect() as conn:
         conn.execute(
             "CREATE TABLE sys_query_history (user_id INTEGER, query_id INTEGER, query_text VARCHAR, "
@@ -74,11 +74,63 @@ def test_query_view_drops_failed_and_epoch_sentinel_queries() -> None:
         conn.executemany(
             "INSERT INTO sys_query_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (1, 1, "select ok", "SELECT", "2026-01-01", "2026-01-01", "default", "success"),
-                (1, 2, "select failed", "SELECT", "2026-01-01", "2026-01-01", "default", "failed"),
-                (1, 3, "select epoch", "SELECT", "2000-01-01", "2026-01-01", "default", "success"),
+                (1, 1, "select ok", "SELECT", "2026-01-01 10:00:00", "2026-01-01 10:01:00", "default", "success"),
+                (1, 2, "select failed", "SELECT", "2026-01-01 10:00:00", "2026-01-01 10:05:00", "default", "failed"),
+                (
+                    1,
+                    3,
+                    "select canceled",
+                    "SELECT",
+                    "2026-01-01 10:00:00",
+                    "2026-01-01 10:02:00",
+                    "default",
+                    "canceled",
+                ),
+                (1, 4, "select epoch", "SELECT", "2000-01-01 00:00:00", "2026-01-01 10:00:00", "default", "failed"),
             ],
         )
         conn.execute(_QUERY_VIEW_SQL.read_text(encoding="utf-8"))
-        kept = [row[0] for row in conn.execute("SELECT query_text FROM query_view").fetchall()]
-    assert kept == ["select ok"]
+        kept = [row[0] for row in conn.execute("SELECT query_text FROM query_view ORDER BY query_id").fetchall()]
+    assert kept == ["select ok", "select failed", "select canceled"]
+
+
+def test_cpu_charts_drop_epoch_sentinel_segments_and_keep_failed_query_cpu() -> None:
+    """CPU charts keep real segment durations from failed/canceled queries and drop 2000-01-01 sentinel rows."""
+    sql_dir = _QUERY_VIEW_SQL.parent
+    with duckdb.connect() as conn:
+        conn.execute(
+            "CREATE TABLE sys_query_history (user_id INTEGER, query_id INTEGER, query_text VARCHAR, "
+            "query_type VARCHAR, start_time TIMESTAMP, end_time TIMESTAMP, query_label VARCHAR, status VARCHAR)"
+        )
+        conn.executemany(
+            "INSERT INTO sys_query_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, 1, "select ok", "SELECT", "2026-01-01 15:00:00", "2026-01-01 15:01:00", "default", "success"),
+                (1, 2, "select failed", "SELECT", "2026-01-01 15:00:00", "2026-01-01 15:05:00", "default", "failed"),
+            ],
+        )
+        conn.execute(
+            "CREATE TABLE sys_query_detail (user_id INTEGER, query_id INTEGER, step_id INTEGER, "
+            "start_time TIMESTAMP, end_time TIMESTAMP, duration BIGINT)"
+        )
+        conn.executemany(
+            "INSERT INTO sys_query_detail VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                # Real segment from successful query: 100 ms
+                (1, 1, -1, "2026-01-01 15:00:00", "2026-01-01 15:00:00.1", 100_000),
+                # Real segment from failed query before failure: 250 ms
+                (1, 2, -1, "2026-01-01 15:00:00", "2026-01-01 15:00:00.25", 250_000),
+                # Unstarted sentinel segment from failed query: ~27 years
+                (1, 2, -1, "2000-01-01 00:00:00", "2026-01-01 15:00:00", 849_547_094_240_000),
+            ],
+        )
+        conn.execute(_QUERY_VIEW_SQL.read_text(encoding="utf-8"))
+        by_type = conn.execute(
+            (sql_dir / "7_chart_cpu_consumption_by_query_type.sql").read_text(encoding="utf-8")
+        ).fetchall()
+        by_hour_sql = (sql_dir / "9_chart_cpu_consumption_by_hour_and_query_type.sql").read_text(encoding="utf-8")
+        by_hour = conn.execute(
+            by_hour_sql.replace("date_part(hour,start_time)", 'date_part(\'hour\',"CAST(start_time AS TIMESTAMP)")')
+        ).fetchall()
+    assert by_type == [("chart_cpu_consumption_by_query_type", "BI Query", 350.0)]
+    assert by_hour == [("chart_cpu_consumption_by_hour_and_query_type", "BI Query", 350.0, 15)]

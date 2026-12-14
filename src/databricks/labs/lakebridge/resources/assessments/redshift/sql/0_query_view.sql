@@ -46,7 +46,6 @@ as
  where query_label not in('metrics', 'other', 'health', 'cmstats') 
    and (query_label not like 'statement%' 
    and query_label not like 'stmt%')
-   and status = 'success'
    and start_time > '2000-01-01'
  )
 ;
