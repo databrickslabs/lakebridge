@@ -3,7 +3,9 @@ with query_metrics as (select user_id
                                ,query_id 
                                ,duration/1000.0 as run_time_ms
                            from sys_query_detail
-                          where step_id = -1)
+                          where step_id = -1
+                            and start_time > '2000-01-01'
+                            and end_time > '2000-01-01')
       ,query_overview as (select * from query_view natural join query_metrics)
 select 'chart_cpu_consumption_by_query_type' set_name
       ,query_type
