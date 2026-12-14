@@ -64,8 +64,8 @@ def test_query_view_classifies_statement(
     assert query_types[query_text] == expected, recorded_type
 
 
-def test_query_view_drops_epoch_sentinel_but_keeps_failed_queries() -> None:
-    """Failed/canceled queries with real start times stay in query_view; 2000-01-01 sentinel rows are dropped."""
+def test_query_view_drops_placeholder_start_but_keeps_failed_queries() -> None:
+    """Failed/canceled queries with real start times stay in query_view; rows with a placeholder 2000-01-01 start are dropped."""
     with duckdb.connect() as conn:
         conn.execute(
             "CREATE TABLE sys_query_history (user_id INTEGER, query_id INTEGER, query_text VARCHAR, "
@@ -94,8 +94,8 @@ def test_query_view_drops_epoch_sentinel_but_keeps_failed_queries() -> None:
     assert kept == ["select ok", "select failed", "select canceled"]
 
 
-def test_cpu_charts_drop_epoch_sentinel_segments_and_keep_failed_query_cpu() -> None:
-    """CPU charts keep real segment durations from failed/canceled queries and drop 2000-01-01 sentinel rows."""
+def test_cpu_charts_drop_placeholder_start_segments_and_keep_failed_query_cpu() -> None:
+    """CPU charts keep real segment durations from failed/canceled queries and drop rows with a placeholder 2000-01-01 start."""
     sql_dir = _QUERY_VIEW_SQL.parent
     with duckdb.connect() as conn:
         conn.execute(
@@ -120,7 +120,7 @@ def test_cpu_charts_drop_epoch_sentinel_segments_and_keep_failed_query_cpu() -> 
                 (1, 1, -1, "2026-01-01 15:00:00", "2026-01-01 15:00:00.1", 100_000),
                 # Real segment from failed query before failure: 250 ms
                 (1, 2, -1, "2026-01-01 15:00:00", "2026-01-01 15:00:00.25", 250_000),
-                # Unstarted sentinel segment from failed query: ~27 years
+                # Segment that never started (placeholder 2000-01-01 start): ~27 years
                 (1, 2, -1, "2000-01-01 00:00:00", "2026-01-01 15:00:00", 849_547_094_240_000),
             ],
         )
