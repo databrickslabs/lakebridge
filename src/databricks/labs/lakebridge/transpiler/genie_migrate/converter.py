@@ -5,7 +5,7 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
@@ -158,16 +158,16 @@ class GenieMigrateConverter:
         error_path: Path | None,
         skill_paths: Sequence[str] = (),
     ) -> GenieMigrateResult:
+        started = self._now()
         source = SOURCE_DIALECTS[source_dialect]
         target = TARGET_TECHNOLOGIES[target_technology]
-        run = self._run_folder(user_name, source_dialect)
+        run = self._run_folder(user_name, source_dialect, started)
         folder_id = self._prepare_run_folder(run)
-        display_name = f"Migration Project - {source.label} to {target.label}"
-        project = self._create_project(run, folder_id, source.dialect, target.framework, display_name)
+        project = self._create_project(run, folder_id, source, target)
         url = self._project_url(project)
         self._upload(sources, run, project)
         names = self._add_files(sources, run, project)
-        logger.info(f"Converting {len(names)} files in the migration project: {url}")
+        logger.info(f"Converting {_files(len(names))}…")
         error = None
         try:
             self._convert(project, names, list(skill_paths))
@@ -181,12 +181,13 @@ class GenieMigrateConverter:
         except OSError as err:
             msg = f"Could not read the conversion's results ({err}). The converted files are in the project: {url}"
             raise GenieMigrateError(msg) from err
-        result = self._results(run, url, files, sources.root, output_folder, error_path, error)
+        result = self._results(run, url, files, sources.root, output_folder, error_path, error, started)
         result.project, result.run_folder = project, run
         return result
 
-    def _run_folder(self, user_name: str, source_dialect: str) -> str:
-        timestamp = self._now().strftime("%Y-%m-%d_%H%M%S")
+    @staticmethod
+    def _run_folder(user_name: str, source_dialect: str, started: datetime) -> str:
+        timestamp = started.strftime("%Y-%m-%d_%H%M%S")
         return f"/Users/{user_name}/migrations/{source_dialect}/run_{timestamp}"
 
     def _prepare_run_folder(self, run: str) -> int:
@@ -198,11 +199,12 @@ class GenieMigrateConverter:
         assert folder_id is not None, "The workspace returns an object id for an existing folder."
         return folder_id
 
-    def _create_project(
-        self, run: str, folder_id: int, dialect: SourceDialect, framework: TargetFramework, display_name: str
-    ) -> str:
+    def _create_project(self, run: str, folder_id: int, source: _SourceChoice, target: _TargetChoice) -> str:
         destination = Location(workspace=WorkspaceLocation(path=f"{run}/converted"))
-        config = ProjectConfig(source_dialect=dialect, target_framework=framework, destination_location=destination)
+        config = ProjectConfig(
+            source_dialect=source.dialect, target_framework=target.framework, destination_location=destination
+        )
+        display_name = f"Migration Project - {source.label} to {target.label}"
         project = Project(display_name=display_name, folder=f"folders/{folder_id}", project_config=config)
         try:
             created = self._ws.genie_migrate.create(project)
@@ -218,7 +220,7 @@ class GenieMigrateConverter:
         return f"{host}/editor/migrations/{project_id}"
 
     def _upload(self, sources: SourceFiles, run: str, project: str) -> None:
-        logger.info(f"Uploading {len(sources.relative_paths)} files to: {run}/src")
+        logger.info(f"Uploading {_files(len(sources.relative_paths))}…")
         archive = sources.archive("src")
         try:
             # Imported as `src.zip` with format AUTO, the workspace expands the archive into `src/`.
@@ -247,11 +249,13 @@ class GenieMigrateConverter:
         # Without `--skills`, the conversion discovers skills itself; with it, it uses only those.
         skills = SkillSelection(mode=SkillSelectionMode.EXPLICIT, paths=skill_paths) if skill_paths else None
         runs = math.ceil(len(names) / FILES_PER_RUN)
+        converted = 0
         for number, start in enumerate(range(0, len(names), FILES_PER_RUN), start=1):
             batch = names[start : start + FILES_PER_RUN]
             operation = self._start_run(project, batch, skills)
-            run = self._wait(operation, number, runs)
+            run = self._wait(operation, number, runs, converted, len(names))
             self._check_run(run, number)
+            converted += _converted(run)
 
     def _start_run(self, project: str, names: list[str], skills: SkillSelection | None) -> ConvertProjectFilesOperation:
         try:
@@ -263,22 +267,23 @@ class GenieMigrateConverter:
         except OSError as err:
             raise GenieMigrateError(f"Could not start a conversion run: {err}") from err
 
-    def _wait(self, operation: ConvertProjectFilesOperation, number: int, runs: int) -> ConversionRun | None:
-        """Waits for the run, logging its progress; `wait()` would say nothing until it ends."""
-        progress = None
+    def _wait(
+        self, operation: ConvertProjectFilesOperation, number: int, runs: int, before: int, total: int
+    ) -> ConversionRun | None:
+        """Waits for the run, logging how many files are converted across the runs; `wait()` would say nothing until it
+        ends. `before` is how many earlier runs converted, `total` how many files all the runs convert."""
+        logged = before
         try:
             while not operation.done():
-                current = _progress(operation.metadata())
-                if current != progress:
-                    logger.info(f"Conversion run {number} of {runs}: {current[0]} of {current[1]} files finished.")
-                    progress = current
+                current = operation.metadata()
+                logged = _log_converted(current, before, total, logged)
                 self._sleep(self._poll_seconds)
         except OSError as err:
             raise GenieMigrateError(f"Could not check on the conversion ({err}).") from err
         run = operation.metadata()
+        _log_converted(run, before, total, logged)
         state = run.state.value.removeprefix("CONVERSION_RUN_STATE_") if run and run.state else "UNKNOWN"
-        finished, total = _progress(run)
-        logger.info(f"Conversion run {number} of {runs} ended {state}: {finished} of {total} files finished.")
+        logger.debug(f"Conversion run {number} of {runs} ended {state}.")
         return run
 
     @staticmethod
@@ -307,6 +312,7 @@ class GenieMigrateConverter:
         output_folder: Path,
         error_path: Path | None,
         error: str | None,
+        started: datetime,
     ) -> GenieMigrateResult:
         src_prefix = f"{run}/src/"
         results = [_source_result(file, src_prefix) for file in files]
@@ -328,7 +334,11 @@ class GenieMigrateConverter:
             logger.error(write_error)
         if write_errors and error is None:
             error = f"Some converted files couldn't be written locally; they're in the project: {url}"
-        logger.info(f"The migration project: {url}")
+        if failed or error:
+            logger.info(f"The migration project: {url}")
+        else:
+            elapsed = self._now() - started
+            logger.info(_finished(len(results), elapsed, url))
         summary: dict[str, int | str | None] = {
             "total_files_processed": len(results),
             "total_queries_processed": len(outputs),
@@ -347,11 +357,42 @@ class GenieMigrateConverter:
             logger.warning(f"Could not delete the migration project {project}: {err}")
 
 
-def _progress(run: ConversionRun | None) -> tuple[int, int]:
-    """How many of a run's files are finished, and how many it has."""
+def _converted(run: ConversionRun | None) -> int:
+    """How many of a run's files are converted."""
     files = run.files if run and run.files else []
-    finished = sum(1 for file in files if file.status in _FINISHED)
-    return finished, len(files)
+    return sum(1 for file in files if file.status in _CONVERTED)
+
+
+def _log_converted(run: ConversionRun | None, before: int, total: int, logged: int) -> int:
+    """Logs how many files are converted across the runs, if it isn't the `logged` count; returns the count."""
+    converted = before + _converted(run)
+    if converted != logged:
+        logger.info(f"{converted} of {total} files converted")
+    return converted
+
+
+def _files(count: int) -> str:
+    return "1 file" if count == 1 else f"{count} files"
+
+
+def _duration(elapsed: timedelta) -> str:
+    """`1h 5m`, `1m 21s` or `45s`."""
+    minutes, seconds = divmod(int(elapsed.total_seconds()), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
+def _finished(files: int, elapsed: timedelta, url: str) -> str:
+    """What a conversion that converted every file ends with: where to review the converted code."""
+    return (
+        f"✓ Conversion finished · {_files(files)} · {_duration(elapsed)}\n\n"
+        f"Open your migration project:\n{url}\n\n"
+        "Review the converted code there, then run data validation."
+    )
 
 
 def _source_result(file: ProjectFile, src_prefix: str) -> _SourceResult:
@@ -371,7 +412,7 @@ def _report(results: Sequence[_SourceResult], outputs: dict[PurePosixPath, Path]
     failed = []
     for result in results:
         if result.source in outputs:
-            logger.info(f"{result.source}: {result.status}, written to {outputs[result.source]}")
+            logger.debug(f"{result.source}: {result.status}, written to {outputs[result.source]}")
         elif result.converted:
             logger.warning(f"{result.source}: {result.status}, but its output couldn't be written locally")
         else:
