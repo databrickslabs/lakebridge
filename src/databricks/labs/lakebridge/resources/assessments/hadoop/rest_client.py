@@ -1,7 +1,8 @@
 """REST client shared by the Hadoop profiler steps.
 
 - one ``requests`` session per base URL, with optional basic auth and TLS verification on, off or against a CA bundle;
-- connect and read timeouts, and a short retry on connection errors only;
+- connect and read timeouts, and a short retry on connection errors and on HTTP 500, 502, 503 and 504, which a busy
+  service returns now and then;
 - ``HadoopApiError`` for unreachable services, HTTP errors, timeouts and non-JSON bodies (such as a login page);
 - ResourceManager HA: the client for the RM whose ``haState`` is ``ACTIVE``.
 
@@ -25,6 +26,11 @@ CONNECT_TIMEOUT_SECONDS = 10.0
 READ_TIMEOUT_SECONDS = 300.0
 MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 2.0
+# Server errors a busy service returns now and then; the same request usually succeeds a moment later.
+RETRY_STATUSES = frozenset({500, 502, 503, 504})
+# A server error the caller knows the same request will repeat (as Cloudera Manager's unknown-metric error), so it is
+# not retried. Takes the status code and the body.
+Permanent = Callable[[int, str], bool]
 
 # The characters a JSON text can start with.
 JSON_FIRST_CHARACTERS = frozenset('{["-0123456789tfn')
@@ -121,13 +127,19 @@ class RestClient:
     def base_url(self) -> str:
         return self._base_url
 
-    def get_text(self, path: str, params: Mapping[str, str | int] | None = None) -> str:
+    def get_text(
+        self,
+        path: str,
+        params: Mapping[str, str | int] | None = None,
+        *,
+        permanent: Permanent | None = None,
+    ) -> str:
         """GET ``path`` and return the body, which must look like JSON.
 
         Only the first character is checked, which catches login pages and plain text; large bodies are parsed once, by
         DuckDB, which rejects malformed JSON when storing them.
         """
-        text = self.get_plain_text(path, params)
+        text = self.get_plain_text(path, params, permanent=permanent)
         if text.lstrip()[:1] not in JSON_FIRST_CHARACTERS:
             raise self._not_json(path)
         return text
@@ -135,16 +147,34 @@ class RestClient:
     def _not_json(self, path: str) -> HadoopApiError:
         return not_json_error(path, self._base_url)
 
-    def get_plain_text(self, path: str, params: Mapping[str, str | int] | None = None) -> str:
-        """GET ``path`` and return the body as is, for plain-text endpoints (Cloudera Manager's /api/version)."""
-        response = self._get(path, params)
-        if response.status_code >= 400:
-            raise HadoopHttpError(
-                self._http_error_message(path, response.status_code),
-                status_code=response.status_code,
-                body=response.text,
-            )
-        return response.text
+    def get_plain_text(
+        self,
+        path: str,
+        params: Mapping[str, str | int] | None = None,
+        *,
+        permanent: Permanent | None = None,
+    ) -> str:
+        """GET ``path`` and return the body as is, for plain-text endpoints (Cloudera Manager's /api/version).
+
+        A server error in ``RETRY_STATUSES`` is retried, unless ``permanent`` says the same request will repeat it.
+        """
+        attempt = 1
+        while True:
+            response = self._get(path, params)
+            status_code = response.status_code
+            if status_code < 400:
+                return response.text
+            retry = status_code in RETRY_STATUSES and not (permanent and permanent(status_code, response.text))
+            if not retry or attempt >= MAX_ATTEMPTS:
+                attempts = f" after {attempt} attempts" if retry else ""
+                raise HadoopHttpError(
+                    self._http_error_message(path, status_code) + attempts,
+                    status_code=status_code,
+                    body=response.text,
+                )
+            logger.warning(f"GET {path} from {self._base_url} returned HTTP {status_code}; retrying")
+            self._sleep(RETRY_BACKOFF_SECONDS * attempt)
+            attempt += 1
 
     def _http_error_message(self, path: str, status_code: int) -> str:
         hint = _HTTP_STATUS_HINTS.get(status_code, "")

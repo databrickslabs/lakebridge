@@ -231,6 +231,11 @@ def invalid_metric_name(error: HadoopHttpError) -> str | None:
     return match.group(1) if match else None
 
 
+def is_invalid_metric_error(status_code: int, body: str) -> bool:
+    """Whether a response is CM's ``Invalid metric 'x'`` error, which the same query always repeats."""
+    return status_code in _INVALID_METRIC_STATUSES and _INVALID_METRIC.search(body) is not None
+
+
 def item_for_metric(metric: str, items: Sequence[str]) -> str | None:
     """The select item that uses ``metric``: the item's expression equals it or contains it as a whole word."""
     for item in items:

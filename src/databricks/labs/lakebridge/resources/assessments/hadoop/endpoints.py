@@ -7,8 +7,9 @@ reads one document per request.
 import calendar
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 
 from databricks.labs.lakebridge.resources.assessments.hadoop.ambari import (
     COMPONENT_CALLS,
@@ -25,6 +26,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.cloudera_manager im
     api_root,
     build_timeseries_query,
     invalid_metric_name,
+    is_invalid_metric_error,
     item_for_metric,
     json_object,
     metric_expression,
@@ -34,6 +36,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.cloudera_manager im
     resolve_impala_service,
     select_cluster,
 )
+from databricks.labs.lakebridge.resources.assessments.hadoop.extract import PartialFetch
 from databricks.labs.lakebridge.resources.assessments.hadoop.extract_runs import ExtractRun
 from databricks.labs.lakebridge.resources.assessments.hadoop.hadoop_config import (
     ClouderaManagerConfig,
@@ -174,10 +177,12 @@ def cm_timeseries(client: RestClient, config: HadoopConfig, _run: ExtractRun) ->
     return [_timeseries_envelope(client, root, query, start, end) for query in TIMESERIES_QUERIES]
 
 
-def cm_impala_queries(client: RestClient, config: HadoopConfig, run: ExtractRun) -> Iterator[str]:
-    """Impala query pages by time interval, yielded lazily.
+def cm_impala_queries(client: RestClient, config: HadoopConfig, run: ExtractRun) -> PartialFetch:
+    """Impala query pages by time interval, read lazily, one window at a time.
 
-    Initial: the last ``impala_lookback_days`` days and today, up to now. Incremental: yesterday only, as the original.
+    Initial: the last ``impala_lookback_days`` days and today, up to now. Incremental: yesterday only, as the original. A
+    window that cannot be read (after the client's retries) is skipped and named in the step's status, as the original
+    lost only that window's file; the other windows are still read.
     """
     cm = _cm_config(config)
     root = api_root(client, cm)
@@ -192,10 +197,15 @@ def cm_impala_queries(client: RestClient, config: HadoopConfig, run: ExtractRun)
     else:
         window_start, stop = today - timedelta(days=1), today
     interval = timedelta(minutes=cm.impala_interval_minutes)
-    while window_start < stop:
-        window_end = min(window_start + interval, stop)
-        yield from _impala_window(client, path, cm, window_start, window_end)
-        window_start = window_end
+
+    def windows() -> Iterator[tuple[str, Callable[[], Iterator[str]]]]:
+        start = window_start
+        while start < stop:
+            end = min(start + interval, stop)
+            yield f"{_iso_millis(start)} to {_iso_millis(end)}", partial(_impala_window, client, path, cm, start, end)
+            start = end
+
+    return PartialFetch("Impala query window", windows())
 
 
 def one_month_before(day: date) -> date:
@@ -220,7 +230,9 @@ def _timeseries_envelope(client: RestClient, root: str, query: TimeseriesQuery, 
     while metrics:
         try:
             response = client.get_text(
-                f"{root}/timeseries", {"query": build_timeseries_query(metrics, query.where), **window}
+                f"{root}/timeseries",
+                {"query": build_timeseries_query(metrics, query.where), **window},
+                permanent=is_invalid_metric_error,
             )
             break
         except HadoopHttpError as error:

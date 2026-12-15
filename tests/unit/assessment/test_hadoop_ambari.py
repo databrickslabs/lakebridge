@@ -342,9 +342,9 @@ def test_a_404_for_a_service_the_cluster_has_is_an_error() -> None:
 def test_a_server_error_on_a_component_is_an_error() -> None:
     routes = _empty_routes()
     routes[f"{_CLUSTER}/services/HDFS/components/NAMENODE?fields=metrics"] = (500, "boom")
-    client, _ = _client(routes)
+    client = RestClient(_BASE, session=_FakeSession(routes), sleep=lambda _seconds: None)  # type: ignore[arg-type]
 
-    with pytest.raises(HadoopApiError, match="returned HTTP 500"):
+    with pytest.raises(HadoopApiError, match="returned HTTP 500 after 3 attempts"):
         endpoints.ambari_component_metrics(client, _config(cluster="sim"), RUN)
 
 

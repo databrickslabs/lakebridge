@@ -2,7 +2,7 @@
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +18,7 @@ from databricks.labs.lakebridge.resources.assessments.hadoop.cloudera_manager im
     ClouderaManagerError,
     api_root,
     invalid_metric_name,
+    is_invalid_metric_error,
     item_for_metric,
     metric_expression,
     path_segment,
@@ -70,7 +71,8 @@ class _Cm:
         self.requests.append((path, dict(params or {})))
         return self._handler(path, dict(params or {}))
 
-    def get_text(self, path: str, params: dict | None = None) -> str:
+    def get_text(self, path: str, params: dict | None = None, *, permanent=None) -> str:
+        self.permanent = permanent
         return self.get_plain_text(path, params)
 
     def get_json(self, path: str, params: dict | None = None):
@@ -266,7 +268,7 @@ def test_an_invalid_metric_reported_with_http_500_names_the_metric() -> None:
     [
         (400, '{"message": "Bad query"}'),  # a 400 that is not about a metric
         (500, '{"message": "Internal server error"}'),  # a server error that is not about a metric
-        (404, '{"message": "Invalid metric \'impala_memory_rss\' in \'select ...\'"}'),  # wrong status for it
+        (404, "{\"message\": \"Invalid metric 'impala_memory_rss' in 'select ...'\"}"),  # wrong status for it
     ],
 )
 def test_other_errors_are_not_treated_as_an_invalid_metric(status: int, body: str) -> None:
@@ -311,7 +313,7 @@ def test_unknown_metrics_are_dropped_one_at_a_time_and_recorded() -> None:
 def test_an_invalid_metric_error_that_names_no_query_metric_is_raised() -> None:
     def unrelated(path: str, params: dict) -> str:
         if path == "/api/v12/timeseries":
-            raise HadoopHttpError("bad", status_code=400, body='{"message": "Invalid metric \'nope\' in \'select\'"}')
+            raise HadoopHttpError("bad", status_code=400, body="{\"message\": \"Invalid metric 'nope' in 'select'\"}")
         return _standard_cm(path, params)
 
     with pytest.raises(HadoopHttpError):
@@ -433,6 +435,133 @@ def test_impala_truncation_at_the_page_cap_is_logged(fixed_clock: None, caplog: 
         list(endpoints.cm_impala_queries(_client(impala), config, RUN))
 
     assert "impala_max_pages=1 allows" in caplog.text
+
+
+def test_timeseries_requests_do_not_retry_the_invalid_metric_error() -> None:
+    fake_cm = _Cm(_standard_cm)
+
+    endpoints.cm_timeseries(cast(RestClient, fake_cm), _config(), RUN)
+
+    assert fake_cm.permanent is is_invalid_metric_error
+    assert is_invalid_metric_error(500, "{\"message\": \"Invalid metric 'x' in 'select x'\"}")
+    assert is_invalid_metric_error(400, "{\"message\": \"Invalid metric 'x' in 'select x'\"}")
+    assert not is_invalid_metric_error(500, '{"message": "Internal server error"}')
+    assert not is_invalid_metric_error(404, "{\"message\": \"Invalid metric 'x' in 'select x'\"}")
+
+
+_SECOND_WINDOW_FROM = "2026-11-22T01:00:00.000Z"
+
+
+def test_an_unreadable_impala_window_is_skipped_and_the_others_are_kept(
+    fixed_clock: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    def impala(path: str, params: dict) -> str:
+        if not path.endswith("/impalaQueries"):
+            return _standard_cm(path, params)
+        if params["from"] == _SECOND_WINDOW_FROM:
+            raise HadoopHttpError("GET impalaQueries returned HTTP 500 after 3 attempts", status_code=500, body="{}")
+        if params["from"] in (_FIRST_WINDOW_FROM, "2026-11-22T02:00:00.000Z"):
+            return _impala_page(0 if params["from"] == _FIRST_WINDOW_FROM else 1, 1)
+        return _impala_page(0, 0)
+
+    fetched = endpoints.cm_impala_queries(_client(impala), _config(extract_impala_queries=True), RUN)
+    with caplog.at_level(logging.WARNING):
+        bodies = list(fetched)
+
+    # The windows before and after the failing one are both read.
+    assert [json.loads(body)["queries"][0]["queryId"] for body in bodies] == ["q0", "q1"]
+    assert fetched.skipped == [
+        "2026-11-22T01:00:00.000Z to 2026-11-22T02:00:00.000Z (GET impalaQueries returned HTTP 500 after 3 attempts)"
+    ]
+    assert "Skipping the Impala query window 2026-11-22T01:00:00.000Z" in caplog.text
+
+
+def test_the_impala_step_fails_when_no_window_can_be_read(fixed_clock: None) -> None:
+    def impala(path: str, params: dict) -> str:
+        if path.endswith("/impalaQueries"):
+            raise HadoopHttpError(f"window {params['from']} failed", status_code=503, body="{}")
+        return _standard_cm(path, params)
+
+    fetched = endpoints.cm_impala_queries(_client(impala), _config(extract_impala_queries=True), RUN)
+    with pytest.raises(HadoopHttpError, match=f"window {_FIRST_WINDOW_FROM} failed"):
+        list(fetched)
+
+
+def test_reading_stops_after_three_windows_fail_in_a_row_and_keeps_what_was_read() -> None:
+    def fails() -> Iterator[str]:
+        raise HadoopHttpError("HTTP 503 after 3 attempts", status_code=503, body="{}")
+
+    def must_not_run() -> Iterator[str]:
+        raise AssertionError("no window is read after three failed in a row")
+
+    fetched = extract.PartialFetch(
+        "Impala query window",
+        [
+            ("w1", lambda: iter(["one"])),
+            ("w2", fails),
+            ("w3", lambda: iter(["three"])),
+            ("w4", fails),
+            ("w5", fails),
+            ("w6", fails),
+            ("w7", must_not_run),
+        ],
+    )
+
+    assert list(fetched) == ["one", "three"]
+    assert fetched.stopped_after == "w6"
+    assert fetched.summary().endswith("stopped after 3 failed in a row, so those after w6 were not read")
+    assert fetched.summary().startswith("skipped 4 unreadable Impala query window(s): w2 (HTTP 503 after 3 attempts)")
+
+
+def test_when_cloudera_manager_is_down_the_step_fails_after_three_windows() -> None:
+    tried: list[str] = []
+
+    def down(name: str) -> Callable[[], Iterator[str]]:
+        def read() -> Iterator[str]:
+            tried.append(name)
+            raise HadoopApiError(f"{name}: connection refused")
+
+        return read
+
+    fetched = extract.PartialFetch("Impala query window", [(f"w{i}", down(f"w{i}")) for i in range(1, 100)])
+
+    with pytest.raises(HadoopApiError, match="w1: connection refused"):
+        list(fetched)
+    assert tried == ["w1", "w2", "w3"]
+
+
+def test_the_step_status_names_the_skipped_windows_and_keeps_the_rows(tmp_path: Path) -> None:
+    creds = tmp_path / ".credentials.yml"
+    creds.write_text(
+        "hadoop:\n  distribution: cdh\n  cloudera_manager:\n    url: http://cm:7180\n    extract_impala_queries: true\n",
+        encoding="utf-8",
+    )
+
+    def window_two_fails() -> Iterator[str]:
+        raise HadoopHttpError("HTTP 500 after 3 attempts", status_code=500, body="{}")
+
+    def fetch(*_args) -> extract.PartialFetch:
+        return extract.PartialFetch(
+            "Impala query window",
+            [
+                ("w1", lambda: iter([_impala_page(0, 2)])),
+                ("w2", window_two_fails),
+                ("w3", lambda: iter([_impala_page(2, 1)])),
+            ],
+        )
+
+    message = extract.run_step(
+        step="cm_impala_queries",
+        endpoint="impala",
+        fetch=fetch,
+        sql_dir=_SQL_DIR,
+        db_path=str(tmp_path / "extract.db"),
+        creds_file=creds,
+    )
+
+    assert message == (
+        "cm_impala_queries extracted 3 rows (skipped 1 unreadable Impala query window(s): w2 (HTTP 500 after 3 attempts))"
+    )
 
 
 def test_cm_fetch_without_the_block_is_a_config_error() -> None:

@@ -212,6 +212,10 @@ completes. Steps for sources you did not configure are reported as skipped. If a
 build its table from them, for example because a field has an unexpected type, the responses are still kept in
 `hadoop_raw_responses`.
 
+A request that fails with HTTP 500, 502, 503 or 504 is tried up to three times. If one time slice of Impala queries
+still cannot be read, it is skipped and named in the step's status, and the other slices are kept. After three slices
+fail in a row, the step stops reading and keeps what it has.
+
 ## Initial and incremental runs
 
 The first run in an output folder is the **initial** run. It collects the cluster inventory (configuration, nodes,

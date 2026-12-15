@@ -143,6 +143,48 @@ def test_connection_error_gives_up_after_the_last_attempt() -> None:
     assert sleep.call_count == MAX_ATTEMPTS - 1
 
 
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_a_server_error_is_retried_then_succeeds(status: int) -> None:
+    sleep = MagicMock()
+    session = _session(_response(status, '{"message": "busy"}'), _response())
+    client = RestClient("http://cm:7180", session=session, sleep=sleep)
+
+    assert client.get_text("/api/v12/timeseries") == '{"ok": true}'
+    assert session.get.call_count == 2
+    sleep.assert_called_once()
+
+
+def test_a_server_error_gives_up_after_the_last_attempt() -> None:
+    sleep = MagicMock()
+    session = _session(*[_response(500, "busy")] * MAX_ATTEMPTS)
+    client = RestClient("http://cm:7180", session=session, sleep=sleep)
+
+    with pytest.raises(HadoopHttpError, match=f"returned HTTP 500 after {MAX_ATTEMPTS} attempts") as raised:
+        client.get_text("/api/v12/timeseries")
+    assert raised.value.status_code == 500 and raised.value.body == "busy"
+    assert session.get.call_count == MAX_ATTEMPTS
+    assert sleep.call_count == MAX_ATTEMPTS - 1
+
+
+def test_a_server_error_the_caller_calls_permanent_is_not_retried() -> None:
+    session = _session(_response(500, "Invalid metric 'x'"))
+    client = RestClient("http://cm:7180", session=session, sleep=MagicMock())
+
+    with pytest.raises(HadoopHttpError, match=r"returned HTTP 500$"):
+        client.get_text("/api/v12/timeseries", permanent=lambda status, body: status == 500 and "Invalid" in body)
+    assert session.get.call_count == 1
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 501])
+def test_other_error_statuses_are_not_retried(status: int) -> None:
+    session = _session(_response(status, "{}"))
+    client = RestClient("http://cm:7180", session=session, sleep=MagicMock())
+
+    with pytest.raises(HadoopHttpError):
+        client.get_text("/api/v12/clusters")
+    assert session.get.call_count == 1
+
+
 def test_read_timeout_is_not_retried() -> None:
     session = _session(requests.ReadTimeout("slow"))
     client = RestClient("http://rm:8088", session=session, sleep=MagicMock())
@@ -217,7 +259,7 @@ def test_plain_text_endpoint_is_returned_without_a_json_check() -> None:
 
 
 def test_http_error_keeps_its_status_and_body_for_callers_that_handle_it() -> None:
-    body = '{"message": "Invalid metric \'impala_memory_rss\' in \'select ...\'"}'
+    body = "{\"message\": \"Invalid metric 'impala_memory_rss' in 'select ...'\"}"
     client = RestClient("https://cm.example.net:7183", session=_session(_response(status=400, body=body)))
 
     with pytest.raises(HadoopHttpError) as error:

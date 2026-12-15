@@ -547,7 +547,7 @@ class _HadoopHandler(BaseHTTPRequestHandler):
         query = parse_qs(parts.query)
         path = parts.path
         if path.startswith("/broken/"):
-            return self._send(500, "{}")
+            return self._send(403, "{}")
         if path.startswith("/cm/"):
             return self._cloudera(path.removeprefix("/cm"), query)
         if path == "/standby/yarnui/ws/v1/cluster/info":

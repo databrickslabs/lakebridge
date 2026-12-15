@@ -211,6 +211,15 @@ def test_connection_failure_is_retried_then_succeeds(transport: FakeSystem) -> N
     sleep.assert_called_once()
 
 
+def test_a_server_error_is_retried_then_succeeds(transport: FakeSystem) -> None:
+    sleep = MagicMock()
+    transport.curl_outcomes = [(0, "503", "busy"), (0, "200", '{"ok": true}')]
+
+    assert _client(sleep=sleep).get_text(_INFO_PATH) == '{"ok": true}'
+    assert len(transport.curl_requests()) == 2
+    sleep.assert_called_once()
+
+
 def test_connection_failure_gives_up_after_the_last_attempt(transport: FakeSystem) -> None:
     sleep = MagicMock()
     transport.curl_outcomes = [(6, "", "")] * MAX_ATTEMPTS

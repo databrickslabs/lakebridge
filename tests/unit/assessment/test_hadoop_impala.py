@@ -466,12 +466,12 @@ _ROUTES = {
 
 
 class _ImpalaHandler(BaseHTTPRequestHandler):
-    """Serves the captured bodies at the paths above. `/broken/...` answers HTTP 500, like a daemon that is down."""
+    """Serves the captured bodies at the paths above. `/broken/...` answers HTTP 403, an error that is not retried."""
 
     def _get(self) -> None:
         path = urlsplit(self.path).path
         if path.startswith("/broken/"):
-            return self._send(500, "{}")
+            return self._send(403, "{}")
         if path in _ROUTES:
             return self._send(200, _fixture(_ROUTES[path]))
         return self._send(404, "{}")
@@ -588,7 +588,7 @@ def test_an_unreachable_daemon_is_skipped_and_the_others_rows_are_kept(impala_se
         )
     assert per_daemon == [(f"{impala_server}/a", 20), (f"{impala_server}/b", 29)]
     assert message.startswith("impala_queries extracted 49 rows (skipped 1 unreadable daemon(s): ")
-    assert f"{impala_server}/broken/x returned HTTP 500" in message
+    assert f"{impala_server}/broken/x returned HTTP 403" in message
 
 
 def test_the_step_fails_and_keeps_the_previous_table_when_no_daemon_answers(impala_server: str, tmp_path: Path) -> None:
@@ -612,7 +612,7 @@ def test_the_step_fails_and_keeps_the_previous_table_when_no_daemon_answers(impa
 def test_one_unreachable_server_fails_with_its_own_error(impala_server: str, tmp_path: Path) -> None:
     creds = _daemons_creds(tmp_path, impala_server, "broken/x")
 
-    with pytest.raises(RuntimeError, match="returned HTTP 500"):
+    with pytest.raises(RuntimeError, match="returned HTTP 403"):
         _run_script("impala_queries", tmp_path / "extract.db", creds)
 
 

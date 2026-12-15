@@ -65,6 +65,56 @@ IMPALA_DIRECT_ENDPOINTS: tuple[str, ...] = ("impala_daemons", "impala_catalogd",
 FIRST_DAEMON_STEPS: frozenset[str] = frozenset({"impala_backends"})
 Fetch = Callable[[RestClient, HadoopConfig, ExtractRun], Iterable[str]]
 
+
+class PartialFetch(Iterable[str]):
+    """A fetch's bodies, read part by part; a part that cannot be read is logged, named in ``skipped``, and passed over.
+
+    ``parts`` gives each part's name and a function that reads its bodies; ``what`` names a part in messages. The parts
+    read before a failing one are kept, so one bad answer does not lose the rest. After ``MAX_FAILURES_IN_A_ROW``
+    failures in a row the service is taken to be down and the remaining parts are not read (``stopped_after``), rather
+    than waiting out every part's retries. When no part was read, the first error is raised.
+    """
+
+    MAX_FAILURES_IN_A_ROW = 3
+
+    def __init__(self, what: str, parts: Iterable[tuple[str, Callable[[], Iterable[str]]]]) -> None:
+        self._what = what
+        self._parts = parts
+        self.skipped: list[str] = []
+        self.stopped_after: str | None = None
+
+    def __iter__(self) -> Iterator[str]:
+        read = 0
+        in_a_row = 0
+        first: HadoopApiError | None = None
+        for name, read_part in self._parts:
+            try:
+                yield from read_part()
+            except HadoopApiError as e:
+                logger.warning(f"Skipping the {self._what} {name}: {e}")
+                self.skipped.append(f"{name} ({e})")
+                first = first or e
+                in_a_row += 1
+                if in_a_row >= self.MAX_FAILURES_IN_A_ROW:
+                    self.stopped_after = name
+                    logger.warning(f"{in_a_row} {self._what}s failed in a row; not reading the ones after {name}")
+                    break
+                continue
+            read += 1
+            in_a_row = 0
+        if first is not None and not read:
+            raise first
+
+    def summary(self) -> str:
+        """What was not read, for the step's status; empty when everything was."""
+        if not self.skipped:
+            return ""
+        text = f"skipped {len(self.skipped)} unreadable {self._what}(s): " + "; ".join(self.skipped)
+        if self.stopped_after is not None:
+            text += f"; stopped after {self.MAX_FAILURES_IN_A_ROW} failed in a row, so those after {self.stopped_after} were not read"
+        return text
+
+
 # Every masked response body a step read, as the original profiler saved it, so nothing it kept is lost. Each step
 # replaces its own rows and commits them before it builds its table from them. A step that reuses an earlier step's
 # response (SHARED_RESPONSE_STEPS) stores none: the response is stored once, under the step that read it.
@@ -270,6 +320,8 @@ def _extract(
         params={"distribution": config.distribution},
         streaming=endpoint == "impala",
     )
+    if isinstance(fetched, PartialFetch) and fetched.skipped:
+        return f"{step} extracted {row_count} rows ({fetched.summary()})", True
     return f"{step} extracted {row_count} rows", True
 
 
