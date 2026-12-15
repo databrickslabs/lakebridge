@@ -43,6 +43,11 @@ The profiler connects as your configured user and runs read-only extracts. The p
 
 - **Create (and replace) views** in the target database used for profiling.
 - **Select** from the Amazon Redshift system relations used by the extracts (see below).
+- **See every user's queries** in the SYS views, through the `sys:monitor` role. Without it, the SYS views return only the connecting user's own queries.
+
+  ```sql
+  GRANT ROLE sys:monitor TO <user>;
+  ```
 
 The unified pipeline standardizes on **SYS** monitoring views for query history and CPU charts. Objects referenced by the bundled SQL include, among others:
 
