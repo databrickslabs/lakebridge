@@ -38,8 +38,6 @@ Grant the executing identity these predefined roles on every configured project:
 | `roles/bigquery.metadataViewer` | Dataset and table metadata: storage, streaming inserts, Write API |
 | `roles/bigquery.readSessionUser` | Streaming query results back through the BigQuery Storage Read API |
 
-The profiler only queries `INFORMATION_SCHEMA` metadata views and never reads table data, so it does not need `bigquery.tables.getData`; none of these roles grants it.
-
 ### 4. INFORMATION_SCHEMA / region-scoped views accessed
 
 | Profiler aspect | Region-scoped view | Required permission |
@@ -50,8 +48,6 @@ The profiler only queries `INFORMATION_SCHEMA` metadata views and never reads ta
 | Write API | `region-{region}.INFORMATION_SCHEMA.WRITE_API_TIMELINE` | `bigquery.tables.list` |
 | Reservation timeline | `region-{region}.INFORMATION_SCHEMA.RESERVATIONS_TIMELINE`, `RESERVATION_CHANGES` | `bigquery.reservations.list` |
 | Capacity commitments | `region-{region}.INFORMATION_SCHEMA.CAPACITY_COMMITMENTS`, `CAPACITY_COMMITMENT_CHANGES` | `bigquery.capacityCommitments.list` |
-
-Running the queries also needs `bigquery.jobs.create`, and streaming the results back needs `bigquery.readsessions.create` and `bigquery.readsessions.getData`.
 
 :::warning Attention:
 On **pay-as-you-go pricing** (no BigQuery Editions reservations) the reservation and commitment views are empty. To skip the reservation and commitment queries, set `exclude_reservations_data: true` during configuration (saves BigQuery slot time; the corresponding DuckDB tables are still created as empty stubs so the output schema stays consistent).
