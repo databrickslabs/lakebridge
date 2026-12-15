@@ -395,6 +395,61 @@ def test_a_step_replaces_only_its_own_raw_responses(tmp_path: Path) -> None:
     assert counts == [("yarn_cluster_metrics", 1), ("yarn_nodes", 2)]
 
 
+def _strict_step(tmp_path: Path) -> Path:
+    """A step whose SQL fails on a body whose ``n`` is not an integer."""
+    sql_dir = tmp_path / "sql"
+    sql_dir.mkdir()
+    (sql_dir / "strict_step.sql").write_text("SELECT CAST(doc->>'$.n' AS INTEGER) AS n FROM raw_documents")
+    (sql_dir / "strict_step_ddl.sql").write_text("CREATE TABLE strict_step (n INTEGER)")
+    return sql_dir
+
+
+def _write_strict(sql_dir: Path, db_path: Path, bodies: Iterator[str] | list[str], *, streaming: bool) -> int:
+    return extract.write_table(
+        step="strict_step",
+        sql_dir=sql_dir,
+        db_path=str(db_path),
+        bodies=bodies,
+        params=_DISTRIBUTION_PARAMS,
+        streaming=streaming,
+    )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_raw_responses_are_kept_when_the_table_cannot_be_built(tmp_path: Path, streaming: bool) -> None:
+    sql_dir, db_path = _strict_step(tmp_path), tmp_path / "extract.db"
+    assert _write_strict(sql_dir, db_path, ['{"n":1}'], streaming=streaming) == 1
+
+    with pytest.raises(RuntimeError, match=r"the 2 response\(s\) read are kept in hadoop_raw_responses"):
+        _write_strict(sql_dir, db_path, ['{"n":2}', '{"n":"two"}'], streaming=streaming)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        raw = _rows(conn, f"SELECT sequence, CAST(body AS VARCHAR) FROM {extract.RAW_RESPONSES_TABLE} ORDER BY 1")
+        tables = {name for (name,) in _rows(conn, "SELECT table_name FROM duckdb_tables()")}
+    assert raw == [(1, '{"n":2}'), (2, '{"n":"two"}')]
+    # The earlier table was read from the earlier bodies, so it is not left beside the new ones.
+    assert "strict_step" not in tables
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_failed_fetch_keeps_the_earlier_raw_responses_and_table(tmp_path: Path, streaming: bool) -> None:
+    sql_dir, db_path = _strict_step(tmp_path), tmp_path / "extract.db"
+    _write_strict(sql_dir, db_path, ['{"n":1}'], streaming=streaming)
+
+    def failing() -> Iterator[str]:
+        yield '{"n":2}'
+        raise ConnectionError("lost the service")
+
+    with pytest.raises(ConnectionError):
+        _write_strict(sql_dir, db_path, failing(), streaming=streaming)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        raw = _rows(conn, f"SELECT CAST(body AS VARCHAR) FROM {extract.RAW_RESPONSES_TABLE}")
+        table = _rows(conn, "SELECT n FROM strict_step")
+    assert raw == [('{"n":1}',)]
+    assert table == [(1,)]
+
+
 def test_run_step_skips_an_unconfigured_spark_history_without_writing(tmp_path: Path) -> None:
     creds = tmp_path / ".credentials.yml"
     creds.write_text(yaml.safe_dump({"hadoop": {"distribution": "oth", "yarn": {"urls": ["http://rm:8088"]}}}))

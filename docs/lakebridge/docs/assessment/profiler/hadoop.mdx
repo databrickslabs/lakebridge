@@ -208,7 +208,9 @@ profiler_extract_hadoop_<version>_<YYYYMMDDTHHMMSSZ>.db
 ```
 
 If a YARN step fails, the run fails. If an optional source fails, that step is marked as absent and the run still
-completes. Steps for sources you did not configure are reported as skipped.
+completes. Steps for sources you did not configure are reported as skipped. If a step reads its responses but cannot
+build its table from them, for example because a field has an unexpected type, the responses are still kept in
+`hadoop_raw_responses`.
 
 ## Initial and incremental runs
 

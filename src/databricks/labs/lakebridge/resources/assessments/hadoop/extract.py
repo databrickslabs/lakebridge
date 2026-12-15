@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+import duckdb
 import pandas as pd
 from databricks.labs.blueprint.entrypoint import get_logger
 
@@ -65,8 +66,8 @@ FIRST_DAEMON_STEPS: frozenset[str] = frozenset({"impala_backends"})
 Fetch = Callable[[RestClient, HadoopConfig, ExtractRun], Iterable[str]]
 
 # Every masked response body a step read, as the original profiler saved it, so nothing it kept is lost. Each step
-# replaces its own rows in the same transaction as its table. A step that reuses an earlier step's response
-# (SHARED_RESPONSE_STEPS) stores none: the response is stored once, under the step that read it.
+# replaces its own rows and commits them before it builds its table from them. A step that reuses an earlier step's
+# response (SHARED_RESPONSE_STEPS) stores none: the response is stored once, under the step that read it.
 RAW_RESPONSES_TABLE = "hadoop_raw_responses"
 RAW_RESPONSES_DDL = (
     f"CREATE TABLE IF NOT EXISTS {RAW_RESPONSES_TABLE} "
@@ -322,7 +323,7 @@ def _impala_bodies(
 
     Each daemon is read on its own: one that cannot be read is logged and added to ``failures``, and the others are still
     read, since each coordinator knows only the queries it ran and keeps only the recent ones. When none can be read, the
-    error is raised here, inside the step's transaction, so the previous table is kept.
+    error is raised here, while the bodies are being stored, so nothing is stored.
     """
     for client in clients:
         try:
@@ -401,51 +402,113 @@ def write_table(
     streaming: bool = False,
     store_raw: bool = True,
 ) -> int:
-    """Write the step's table from ``bodies``; with ``store_raw``, also keep each body in ``hadoop_raw_responses``."""
+    """Write the step's table from ``bodies``; with ``store_raw``, first keep each body in ``hadoop_raw_responses``.
+
+    The raw bodies are committed before the table is built from them, so a body the step's SQL cannot read (a field of
+    an unexpected type, say) fails the step but keeps what was fetched. Storing them replaces the step's earlier bodies
+    and drops its earlier table, so the two never disagree. With ``streaming``, one body is in memory at a time.
+    """
     sql = (sql_dir / f"{step}.sql").read_text(encoding="utf-8").strip().rstrip(";")
     ddl = (sql_dir / f"{step}_ddl.sql").read_text(encoding="utf-8").strip()
     # DuckDB rejects unused named parameters.
     bound = {name: value for name, value in params.items() if f"${name}" in sql} or None
     with connect_to_profiler_db(db_path) as conn:
-        conn.begin()
+        if not store_raw:
+            return _build_table(conn, step=step, ddl=ddl, sql=sql, bound=bound, sql_dir=sql_dir, bodies=bodies)
+        stored = _store_raw(conn, step=step, bodies=bodies, streaming=streaming)
         try:
-            for macro in HELPER_MACROS:
-                conn.execute(macro)
-            conn.execute("CREATE TEMP TABLE raw_documents (doc JSON)")
-            conn.execute(f"DROP TABLE IF EXISTS {step}")
-            conn.execute(ddl)
-            conn.execute(RAW_RESPONSES_DDL)
-            conn.execute(f"DELETE FROM {RAW_RESPONSES_TABLE} WHERE step = ?", [step])
-            extracted_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            if streaming:
-                for sequence, body in enumerate(bodies, start=1):
-                    conn.execute("DELETE FROM raw_documents")
-                    conn.execute("INSERT INTO raw_documents VALUES (CAST(? AS JSON))", [body])
-                    if store_raw:
-                        conn.execute(
-                            f"INSERT INTO {RAW_RESPONSES_TABLE} SELECT ?, ?, ?, doc FROM raw_documents",
-                            [step, sequence, extracted_at],
-                        )
-                    conn.execute(f"INSERT INTO {step} SELECT * FROM ({sql})", bound)
-            else:
-                docs = list(bodies)
-                conn.register("_bodies", pd.DataFrame({"sequence": range(1, len(docs) + 1), "doc": docs}))
-                conn.execute("INSERT INTO raw_documents SELECT CAST(doc AS JSON) FROM _bodies ORDER BY sequence")
-                if store_raw:
-                    conn.execute(
-                        f"INSERT INTO {RAW_RESPONSES_TABLE} "
-                        "SELECT ?, CAST(sequence AS INTEGER), ?, CAST(doc AS JSON) FROM _bodies ORDER BY sequence",
-                        [step, extracted_at],
-                    )
-                conn.unregister("_bodies")
+            return _build_table(
+                conn, step=step, ddl=ddl, sql=sql, bound=bound, sql_dir=sql_dir, stored=stored, streaming=streaming
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"{step}: the {stored} response(s) read are kept in {RAW_RESPONSES_TABLE}, but building the table "
+                f"from them failed: {e}"
+            ) from e
+
+
+def _store_raw(conn: duckdb.DuckDBPyConnection, *, step: str, bodies: Iterable[str], streaming: bool) -> int:
+    """Replace the step's raw bodies and drop its table, in one transaction; returns the number of bodies stored."""
+    conn.begin()
+    try:
+        conn.execute(f"DROP TABLE IF EXISTS {step}")
+        conn.execute(RAW_RESPONSES_DDL)
+        conn.execute(f"DELETE FROM {RAW_RESPONSES_TABLE} WHERE step = ?", [step])
+        extracted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        stored = 0
+        if streaming:
+            for stored, body in enumerate(bodies, start=1):
+                conn.execute(
+                    f"INSERT INTO {RAW_RESPONSES_TABLE} VALUES (?, ?, ?, CAST(? AS JSON))",
+                    [step, stored, extracted_at, body],
+                )
+        else:
+            docs = list(bodies)
+            stored = len(docs)
+            conn.register("_bodies", pd.DataFrame({"sequence": range(1, stored + 1), "doc": docs}))
+            conn.execute(
+                f"INSERT INTO {RAW_RESPONSES_TABLE} "
+                "SELECT ?, CAST(sequence AS INTEGER), ?, CAST(doc AS JSON) FROM _bodies ORDER BY sequence",
+                [step, extracted_at],
+            )
+            conn.unregister("_bodies")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return stored
+
+
+def _build_table(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    step: str,
+    ddl: str,
+    sql: str,
+    bound: dict[str, str] | None,
+    sql_dir: Path,
+    bodies: Iterable[str] | None = None,
+    stored: int = 0,
+    streaming: bool = False,
+) -> int:
+    """Build the step's table in one transaction, from ``bodies`` or else from the step's ``stored`` raw bodies.
+
+    The SQL reads every body at once, except with ``streaming``, where it reads one body at a time.
+    """
+    conn.begin()
+    try:
+        for macro in HELPER_MACROS:
+            conn.execute(macro)
+        conn.execute("CREATE TEMP TABLE raw_documents (doc JSON)")
+        conn.execute(f"DROP TABLE IF EXISTS {step}")
+        conn.execute(ddl)
+        if bodies is not None:
+            docs = list(bodies)
+            conn.register("_bodies", pd.DataFrame({"sequence": range(1, len(docs) + 1), "doc": docs}))
+            conn.execute("INSERT INTO raw_documents SELECT CAST(doc AS JSON) FROM _bodies ORDER BY sequence")
+            conn.unregister("_bodies")
+            conn.execute(f"INSERT INTO {step} SELECT * FROM ({sql})", bound)
+        elif not streaming:
+            conn.execute(
+                f"INSERT INTO raw_documents SELECT body FROM {RAW_RESPONSES_TABLE} WHERE step = ? ORDER BY sequence",
+                [step],
+            )
+            conn.execute(f"INSERT INTO {step} SELECT * FROM ({sql})", bound)
+        else:
+            for sequence in range(1, stored + 1):
+                conn.execute("DELETE FROM raw_documents")
+                conn.execute(
+                    f"INSERT INTO raw_documents SELECT body FROM {RAW_RESPONSES_TABLE} WHERE step = ? AND sequence = ?",
+                    [step, sequence],
+                )
                 conn.execute(f"INSERT INTO {step} SELECT * FROM ({sql})", bound)
-            # Optional work across all bodies, such as one row per query when a query is on several pages.
-            after_load = sql_dir / f"{step}_after_load.sql"
-            if after_load.exists():
-                conn.execute(after_load.read_text(encoding="utf-8"))
-            row_count = conn.execute(f"SELECT COUNT(*) FROM {step}").fetchone()
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        # Optional work across all bodies, such as one row per query when a query is on several pages.
+        after_load = sql_dir / f"{step}_after_load.sql"
+        if after_load.exists():
+            conn.execute(after_load.read_text(encoding="utf-8"))
+        row_count = conn.execute(f"SELECT COUNT(*) FROM {step}").fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return int(row_count[0]) if row_count else 0
