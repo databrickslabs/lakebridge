@@ -177,9 +177,13 @@ def test_converts_the_sources_and_writes_each_notebook_flat(ws, sources, tmp_pat
         _project_file("customers.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/customers", NOTEBOOK),
     ]
     ws.workspace.download.return_value = _folder(**{"customers.py": "# c", "orders.py": "# o"})
+    times = iter(
+        [datetime(2026, 11, 26, 9, 30, tzinfo=timezone.utc), datetime(2026, 11, 26, 9, 31, 21, tzinfo=timezone.utc)]
+    )
+    converter = GenieMigrateConverter(ws, sleep=lambda _: None, now=lambda: next(times))
 
     with caplog.at_level(logging.INFO):
-        result = _convert(_converter(ws), sources, tmp_path, skill_paths=["/Workspace/skills/style"])
+        result = _convert(converter, sources, tmp_path, skill_paths=["/Workspace/skills/style"])
 
     output = tmp_path / "output"
     assert (output / "customers.py").read_text() == "# c"
@@ -223,7 +227,13 @@ def test_converts_the_sources_and_writes_each_notebook_flat(ws, sources, tmp_pat
         call(parent=PROJECT, names=names, skill_selection=skills)
     ]
     ws.workspace.download.assert_called_once_with(f"{RUN}/converted", format=ExportFormat.AUTO)
-    assert URL in caplog.text
+    assert [record.getMessage() for record in caplog.records if record.name == converter_module.logger.name] == [
+        "Uploading 2 files…",
+        "Converting 2 files…",
+        "2 of 2 files converted",
+        f"✓ Conversion finished · 2 files · 1m 21s\n\nOpen your migration project:\n{URL}\n\n"
+        "Review the converted code there, then run data validation.",
+    ]
 
 
 def test_writes_each_databricks_sql_query_as_a_sql_file(ws, sources, tmp_path: Path) -> None:
@@ -251,6 +261,11 @@ def test_starts_runs_one_after_another_each_naming_its_files(
         _completed_operation(FileStatus.FILE_STATUS_SUCCESS),
         _completed_operation(FileStatus.FILE_STATUS_ERROR),
     ]
+    ws.genie_migrate.list_files.return_value = [
+        _project_file("customers.sql", FileStatus.FILE_STATUS_SUCCESS, f"{RUN}/converted/customers", NOTEBOOK),
+        _project_file("nested/orders.sql", FileStatus.FILE_STATUS_ERROR, error_message="Unsupported syntax."),
+    ]
+    ws.workspace.download.return_value = _folder(**{"customers.py": "# c"})
 
     with caplog.at_level(logging.INFO):
         result = _convert(_converter(ws), sources, tmp_path)
@@ -261,7 +276,9 @@ def test_starts_runs_one_after_another_each_naming_its_files(
     assert started == [[f"{PROJECT}/files/customers.sql"], [f"{PROJECT}/files/nested/orders.sql"]]
     # Without `--skills`, the conversion discovers skills itself.
     assert [c.kwargs["skill_selection"] for c in calls] == [None, None]
-    assert "Conversion run 2 of 2 ended COMPLETED" in caplog.text
+    # The count runs across the runs; with a file that wasn't converted, the conversion ends with the project.
+    assert [message for message in caplog.messages if message.endswith("files converted")] == ["1 of 2 files converted"]
+    assert caplog.messages[-1] == f"The migration project: {URL}"
 
 
 def test_adds_the_files_in_batches(ws, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

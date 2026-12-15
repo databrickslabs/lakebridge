@@ -74,8 +74,8 @@ Each conversion gets its own folder in your workspace home folder, holding the m
 
 Converted files are written flat into `--output-folder`: `.sql` files for `SPARKSQL`, `.py` notebooks for `PYSPARK`.
 
-Lakebridge logs each file's result and the migration project's URL, and prints the same summary table as the other
-transpilers. Files that weren't converted are counted as errors, and appended to `--error-file-path` with their error.
+Lakebridge logs each file that wasn't converted and the migration project's URL, and prints the same summary table as
+the other transpilers. Files that weren't converted are counted as errors, and appended to `--error-file-path` with their error.
 
 The command exits with a non-zero code when the conversion didn't run to the end; files that failed to convert don't
 change the exit code.
@@ -91,11 +91,14 @@ databricks labs lakebridge transpile --genie-migrate true \
 ```
 
 ```console
-INFO  Uploading 2 files to: /Users/<you>/migrations/snowflake/run_2026-11-26_093000/src
-INFO  Converting 2 files in the migration project: https://<workspace>/editor/migrations/<id>
-INFO  Conversion run 1 of 1: 0 of 2 files finished.
-INFO  Conversion run 1 of 1 ended COMPLETED: 2 of 2 files finished.
-INFO  nested/customers.sql: SUCCESS, written to converted/customers.sql
-INFO  orders.sql: SUCCESS, written to converted/orders.sql
-INFO  The migration project: https://<workspace>/editor/migrations/<id>
+INFO  Uploading 2 files…
+INFO  Converting 2 files…
+INFO  1 of 2 files converted
+INFO  2 of 2 files converted
+INFO  ✓ Conversion finished · 2 files · 1m 21s
+
+Open your migration project:
+https://<workspace>/editor/migrations/<id>
+
+Review the converted code there, then run data validation.
 ```
