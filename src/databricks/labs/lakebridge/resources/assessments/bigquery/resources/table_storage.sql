@@ -1,5 +1,6 @@
 -- data volume relevant for migration is:
--- total_physical_tb_to_transfer = active_physical_tb + long_term_physical_tb + time_travel_physical_tb + fail_safe_physical_tb
+-- total_physical_tb_to_migrate = active_physical_tb + long_term_physical_tb + fail_safe_physical_tb
+-- ACTIVE_PHYSICAL_BYTES already includes TIME_TRAVEL_PHYSICAL_BYTES.
 
 -- table types under consideration:
 -- 'BASE TABLE': Standard BigQuery tables storing data internally. Considered.
@@ -47,7 +48,7 @@ SELECT
     SUM(time_travel_physical_bytes) / power(1024, 4) AS time_travel_physical_tb,
     SUM(fail_safe_physical_bytes) / power(1024, 4) AS fail_safe_physical_tb,
     SUM(active_physical_bytes + long_term_physical_bytes
-        + time_travel_physical_bytes + fail_safe_physical_bytes) / power(1024, 4)
+        + fail_safe_physical_bytes) / power(1024, 4)
       AS total_physical_tb_to_migrate,
     storage_billing_model,
     COUNT(DISTINCT table_schema) AS dataset_count
