@@ -141,11 +141,13 @@ Install and authenticate the CLI:
     </TabItem>
 </Tabs>
 
-Authenticate the CLI:
+Authenticate the CLI with OAuth (opens a browser window to sign in, no personal access token needed):
 
 ```bash
-databricks configure
+databricks auth login --host <workspace-url>
 ```
+
+The command saves a profile in `~/.databrickscfg`. To give it a specific name, add `--profile <profile_name>`.
 
 Verify connectivity: `databricks clusters list`
 
